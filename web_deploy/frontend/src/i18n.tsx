@@ -28,6 +28,12 @@ export const SERBIAN: Record<string, string> = {
   "Several search passes and a self-check. Slower, more thorough.":
     "Više krugova pretrage i samoprovera. Sporije, temeljnije.",
   "Thinking…": "Razmišljam…",
+  "Cancelling… the step in progress finishes first.": "Otkazujem… korak koji je u toku se prvo završava.",
+  "Stop this question (Esc)": "Zaustavi ovo pitanje (Esc)",
+  "Stop this search (Esc)": "Zaustavi ovu pretragu (Esc)",
+  "Stop proposing this outline (Esc)": "Zaustavi predlaganje ovog plana (Esc)",
+  "Search cancelled.": "Pretraga je otkazana.",
+  "Outline cancelled. Edit the topic and plan again.": "Plan je otkazan. Izmenite temu i ponovo napravite plan.",
   Evidence: "Dokazi",
   "Open source": "Otvori izvor",
   Download: "Preuzmi",

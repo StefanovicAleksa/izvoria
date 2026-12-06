@@ -11,6 +11,7 @@ and routes the engine's progress ticks to itself, then records exactly one resul
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from typing import Any, Callable, Optional
 
 from web_deploy.api.engine_port import IEngineHost
@@ -27,6 +28,8 @@ _KINDS = {
     "InvalidPlan": "invalid",
     "ValueError": "invalid",
     "RunNotFound": "not_found",
+    # Stopped by its user (POST /api/runs/{id}/cancel): not a failure, so the browser puts the text back
+    "LiveCallCancelled": "cancelled",
 }
 
 
@@ -46,18 +49,24 @@ class Runner:
         self._live = ThreadPoolExecutor(max_workers=max(1, live_workers), thread_name_prefix="live")
         self._reports = ThreadPoolExecutor(max_workers=max(1, report_workers), thread_name_prefix="report")
 
-    def submit(self, run: Run, work: Callable[[], dict], language: Optional[str], long_running: bool = False) -> None:
+    def submit(self, run: Run, work: Callable[[], dict], language: Optional[str], long_running: bool = False,
+               cancellable: bool = False) -> None:
+        """`cancellable` gives the run a stop signal before it is queued, so a Cancel that arrives while it still
+        waits for a thread stops it at its first step."""
+        if cancellable:
+            run.cancel_token = self._host.new_cancel_token()
         pool = self._reports if long_running else self._live
         pool.submit(self._execute, run, work, language)
 
     def _execute(self, run: Run, work: Callable[[], dict], language: Optional[str]) -> None:
         try:
-            with reporting_to(run):
+            with ExitStack() as scopes:
+                scopes.enter_context(reporting_to(run))
                 if language:
-                    with self._host.language_scope(language):
-                        result = work()
-                else:
-                    result = work()
+                    scopes.enter_context(self._host.language_scope(language))
+                if run.cancel_token is not None:
+                    scopes.enter_context(self._host.cancel_scope(run.cancel_token))
+                result = work()
             run.finish(result)
         except Exception as exc:
             logger.warning(f"Run {run.id} ({run.kind}) for {run.principal.firm} failed: {exc}")

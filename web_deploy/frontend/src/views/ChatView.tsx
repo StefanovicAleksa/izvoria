@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { api, runToCompletion } from "../api/client";
+import { api, isCancelled } from "../api/client";
+import { useLiveRun } from "../api/useLiveRun";
 import type { ChatMessage, ConversationRef, Evidence, ProgressEvent } from "../api/types";
 import { ProgressLine } from "../components/Controls";
 import { CitedText, EvidenceCard, SourcePanel } from "../components/Evidence";
@@ -21,6 +22,7 @@ export function ChatView() {
   const [focus, setFocus] = useState<string | null>(null);
   const [open, setOpen] = useState<Evidence | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
+  const live = useLiveRun();
 
   const refreshList = () =>
     api.get<{ conversations: ConversationRef[] }>("/api/conversations").then((r) => setConversations(r.conversations));
@@ -54,9 +56,10 @@ export function ChatView() {
     setPrompt("");
     setBusy(true);
     setProgress([]);
-    setMessages((m) => [...m, { role: "user", text: question }]);
+    const asked: ChatMessage = { role: "user", text: question };
+    setMessages((m) => [...m, asked]);
     try {
-      const result = await runToCompletion<{ session_id: string; message: ChatMessage }>(
+      const result = await live.start<{ session_id: string; message: ChatMessage }>(
         "/api/chat",
         { prompt: question, language: answerLanguage, mode: reasoned ? "reasoned" : "chat", session_id: sessionId },
         (e) => setProgress((p) => [...p, e]),
@@ -65,7 +68,13 @@ export function ChatView() {
       if (result.session_id !== sessionId) navigate(`/chat/${result.session_id}`, { replace: !sessionId });
       refreshList().catch(() => {});
     } catch (e: any) {
-      setMessages((m) => [...m, { role: "assistant", text: "", error: e.message ?? t("Something went wrong.") }]);
+      if (isCancelled(e)) {
+        // Nothing was recorded: take the question back out of the conversation and put it in the box to edit
+        setMessages((m) => m.filter((message) => message !== asked));
+        setPrompt((current) => current || question);
+      } else {
+        setMessages((m) => [...m, { role: "assistant", text: "", error: e.message ?? t("Something went wrong.") }]);
+      }
     } finally {
       setBusy(false);
     }
@@ -155,7 +164,9 @@ export function ChatView() {
               </div>
             ),
           )}
-          {busy && <ProgressLine events={progress} fallback="Thinking…" />}
+          {busy && (live.cancelling
+            ? <ProgressLine events={[]} fallback="Cancelling… the step in progress finishes first." />
+            : <ProgressLine events={progress} fallback="Thinking…" />)}
           <div ref={bottom} />
         </div>
 
@@ -179,6 +190,11 @@ export function ChatView() {
               <option value="reasoned">{t("Thorough answer")}</option>
             </select>
             <span className="subtle">{t("Enter to send, Shift+Enter for a new line")}</span>
+            {busy && (
+              <button type="button" onClick={live.cancel} disabled={live.cancelling} title={t("Stop this question (Esc)")}>
+                {t("Cancel")}
+              </button>
+            )}
             <button className="primary" type="submit" disabled={busy || !prompt.trim()}>{t("Ask")}</button>
           </div>
         </form>

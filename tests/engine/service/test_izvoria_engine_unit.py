@@ -2,6 +2,8 @@
 # Path: tests/engine/service/test_izvoria_engine_unit.py
 
 import pytest
+
+from app.core.jobs.service.manager import JobManager
 import uuid
 from unittest.mock import Mock, call, patch
 
@@ -1390,6 +1392,8 @@ class TestIngestStopAndDelete:
         from contextlib import nullcontext
         manager = Mock()
         manager.cancellation.side_effect = lambda token: nullcontext()
+        # The real per-context scope, so a test can see which token a job in this context would honour
+        manager.call_cancellation.side_effect = JobManager.call_cancellation
         return manager
 
     @pytest.fixture
@@ -1516,3 +1520,216 @@ class TestIngestStopAndDelete:
         engine._state = EngineState.RESEARCHING
         engine.delete_source(uuid.uuid4())
         removal.remove.assert_called_once()
+
+
+class TestCancelLive:
+    """
+    cancel_live() stops the search, chat or report scoping in progress at its next step. Whatever the pipeline
+    wrapped JobCancelled in, the call raises LiveCallCancelled, records nothing, and keeps the warm models: it
+    stopped between steps, so nothing was left half-held.
+    """
+
+    @pytest.fixture
+    def async_service(self):
+        return Mock()
+
+    @pytest.fixture
+    def job_manager(self):
+        from contextlib import nullcontext
+        manager = Mock()
+        manager.cancellation.side_effect = lambda token: nullcontext()
+        # The real per-context scope, so a test can see which token a job in this context would honour
+        manager.call_cancellation.side_effect = JobManager.call_cancellation
+        return manager
+
+    @pytest.fixture
+    def live_pipeline(self):
+        return Mock()
+
+    @pytest.fixture
+    def qa_pipeline(self):
+        return Mock()
+
+    @pytest.fixture
+    def report_pipeline(self):
+        return Mock()
+
+    @pytest.fixture
+    def report_api(self):
+        return Mock()
+
+    @pytest.fixture
+    def search_history(self):
+        return Mock()
+
+    @pytest.fixture
+    def session_memory(self):
+        memory = Mock()
+        memory.get_history.return_value = []
+        memory.format_prior_context.return_value = ""
+        return memory
+
+    def _engine(self, async_service, job_manager, live_pipeline, qa_pipeline, report_pipeline, report_api,
+                search_history, session_memory, concurrent):
+        engine = IzvoriaEngine(
+            async_model_service=async_service, media_pipeline=Mock(), audio_pipeline=Mock(),
+            live_pipeline=live_pipeline, live_verified_pipeline=Mock(), live_qa_pipeline=qa_pipeline,
+            storage_api=Mock(), session_memory_api=session_memory, retrieval_api=Mock(),
+            search_history_api=search_history, research_report_pipeline=report_pipeline, report_api=report_api,
+            job_manager=job_manager, concurrent_live=concurrent,
+        )
+        engine._state = EngineState.ONLINE
+        return engine
+
+    @pytest.fixture
+    def engine(self, async_service, job_manager, live_pipeline, qa_pipeline, report_pipeline, report_api,
+               search_history, session_memory):
+        return self._engine(async_service, job_manager, live_pipeline, qa_pipeline, report_pipeline, report_api,
+                            search_history, session_memory, concurrent=False)
+
+    @staticmethod
+    def _cancel_then(engine, outcome):
+        """A pipeline step during which the user presses Cancel, then the step returns or raises `outcome`."""
+        def step(*_args, **_kwargs):
+            assert engine.cancel_live() is True
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        return step
+
+    @staticmethod
+    def _wrapped_job_cancelled():
+        from app.core.jobs.exceptions.execution import JobCancelled
+        from app.orchestration.exceptions.workflow import WorkflowExecutionError
+        inner = JobCancelled("rag_reranking was not started: the run was cancelled.")
+        return WorkflowExecutionError(f"Critical Pipeline Crash: {inner}", original_exception=inner)
+
+    def test_nothing_to_cancel_when_no_live_call_runs(self, engine):
+        assert engine.cancel_live() is False
+
+    def test_the_call_s_token_is_the_job_manager_s_ambient_one_and_is_cleared_after(
+            self, engine, job_manager, live_pipeline):
+        seen = {}
+
+        def step(*_args, **_kwargs):
+            seen["token"] = engine._live_cancel
+            return Mock(results=[], execution_time_ms=1)
+        live_pipeline.execute_search.side_effect = step
+
+        engine.search_standard(SearchQuery(prompt="q", limit=5))
+
+        job_manager.cancellation.assert_called_once_with(seen["token"])
+        job_manager.call_cancellation.assert_called_once_with(seen["token"])
+        assert seen["token"] is not None and engine._live_cancel is None
+
+    def test_a_cancelled_search_raises_cancelled_records_nothing_and_keeps_the_models(
+            self, engine, live_pipeline, search_history, async_service):
+        from app.engine.exceptions.lifecycle import LiveCallCancelled
+        live_pipeline.execute_search.side_effect = self._cancel_then(engine, self._wrapped_job_cancelled())
+
+        with pytest.raises(LiveCallCancelled):
+            engine.search_standard(SearchQuery(prompt="mistyped", limit=5))
+
+        search_history.record.assert_not_called()
+        async_service.release_all.assert_not_called()
+        assert engine._live_cancel is None
+
+    def test_a_search_cancelled_during_its_last_step_still_drops_the_result(
+            self, engine, live_pipeline, search_history):
+        from app.engine.exceptions.lifecycle import LiveCallCancelled
+        live_pipeline.execute_search.side_effect = self._cancel_then(engine, Mock(results=[], execution_time_ms=1))
+
+        with pytest.raises(LiveCallCancelled):
+            engine.search_standard(SearchQuery(prompt="mistyped", limit=5))
+
+        search_history.record.assert_not_called()
+
+    def test_a_chat_turn_cancelled_during_generation_is_not_recorded(self, engine, qa_pipeline, session_memory):
+        from app.engine.exceptions.lifecycle import LiveCallCancelled
+        qa_pipeline.execute_conversation_chat.side_effect = self._cancel_then(engine, Mock())
+
+        with patch("app.engine.service.izvoria_engine.build_conversation_history",
+                   return_value=ConversationHistory()):
+            with pytest.raises(LiveCallCancelled):
+                engine.chat(SearchQuery(prompt="mistyped", limit=5), session_id=uuid.uuid4())
+
+        session_memory.record_turn.assert_not_called()
+
+    def test_an_outline_finished_as_it_was_cancelled_is_marked_cancelled(
+            self, engine, report_pipeline, report_api):
+        from app.engine.exceptions.lifecycle import LiveCallCancelled
+        from app.features.deep_research_report.domain.enums import ReportStatus
+        report = Mock()
+        report.id = uuid.uuid4()
+        report_pipeline.propose_plan.side_effect = self._cancel_then(engine, report)
+
+        with pytest.raises(LiveCallCancelled):
+            engine.propose_research_plan("mistyped topic")
+
+        report_api.set_status.assert_called_once_with(report.id, ReportStatus.CANCELLED)
+
+    def test_a_real_failure_is_still_a_failure_and_releases_the_models(self, engine, live_pipeline, async_service):
+        from app.engine.exceptions.lifecycle import LiveCallCancelled
+        live_pipeline.execute_search.side_effect = RuntimeError("CUDA error")
+
+        with pytest.raises(EngineError) as raised:
+            engine.search_standard(SearchQuery(prompt="q", limit=5))
+
+        assert not isinstance(raised.value, LiveCallCancelled)
+        async_service.release_all.assert_called_once_with()
+
+    def test_a_concurrent_engine_has_no_live_cancel(
+            self, async_service, job_manager, live_pipeline, qa_pipeline, report_pipeline, report_api,
+            search_history, session_memory):
+        """Its requests share one job manager, so an ambient token would cancel every request at once."""
+        engine = self._engine(async_service, job_manager, live_pipeline, qa_pipeline, report_pipeline, report_api,
+                              search_history, session_memory, concurrent=True)
+        live_pipeline.execute_search.side_effect = lambda *_a, **_k: (
+            Mock(results=[], execution_time_ms=1) if engine.cancel_live() is False else None)
+
+        assert engine.search_standard(SearchQuery(prompt="q", limit=5)) is not None
+        job_manager.cancellation.assert_not_called()
+
+    def test_a_concurrent_call_stops_through_its_own_scoped_token_only(
+            self, async_service, job_manager, live_pipeline, qa_pipeline, report_pipeline, report_api,
+            search_history, session_memory):
+        """The hosted API's Cancel: one request's token, never the batch-wide one every request would see."""
+        from app.core.jobs.domain.entities import CancellationToken
+        from app.core.jobs.service.manager import _call_token
+        from app.engine.exceptions.lifecycle import LiveCallCancelled
+        from app.engine.service.izvoria_engine import live_cancel_scope
+        engine = self._engine(async_service, job_manager, live_pipeline, qa_pipeline, report_pipeline, report_api,
+                              search_history, session_memory, concurrent=True)
+        mine = CancellationToken()
+        seen = {}
+
+        def step(*_args, **_kwargs):
+            seen["job_token"] = _call_token.get()
+            mine.cancel()
+            return Mock(results=[], execution_time_ms=1)
+        live_pipeline.execute_search.side_effect = step
+
+        with live_cancel_scope(mine):
+            with pytest.raises(LiveCallCancelled):
+                engine.search_standard(SearchQuery(prompt="q", limit=5))
+
+        assert seen["job_token"] is mine
+        search_history.record.assert_not_called()
+        job_manager.cancellation.assert_not_called()
+        # Another request, outside that scope, is untouched by it
+        live_pipeline.execute_search.side_effect = None
+        live_pipeline.execute_search.return_value = Mock(results=[], execution_time_ms=1)
+        assert engine.search_standard(SearchQuery(prompt="q", limit=5)) is not None
+
+    def test_a_token_cancelled_before_the_call_started_stops_it_at_its_first_step(self, engine, live_pipeline):
+        """A web run cancelled while it still waited for a worker thread."""
+        from app.core.jobs.domain.entities import CancellationToken
+        from app.engine.exceptions.lifecycle import LiveCallCancelled
+        from app.engine.service.izvoria_engine import live_cancel_scope
+        token = CancellationToken()
+        token.cancel()
+        live_pipeline.execute_search.side_effect = self._wrapped_job_cancelled()
+
+        with live_cancel_scope(token):
+            with pytest.raises(LiveCallCancelled):
+                engine.search_standard(SearchQuery(prompt="q", limit=5))

@@ -384,3 +384,58 @@ class TestAmbientCancellation:
                                      cancel_token=CancellationToken())
 
         assert result == {"ok": 1}
+
+
+class TestCallCancellation:
+    """JobManager.call_cancellation: one request's token, seen only in its own context, ahead of the ambient one."""
+
+    @pytest.fixture
+    def repo(self):
+        repo = Mock()
+        job = Mock(id=uuid.uuid4())
+        repo.create_job.return_value = job
+        repo.start_job.return_value = job
+        return repo
+
+    def test_a_cancelled_call_token_stops_a_job_in_its_context(self, repo):
+        from app.core.jobs.domain.entities import CancellationToken
+        from app.core.jobs.exceptions.execution import JobCancelled
+        manager = JobManager(repo)
+        token = CancellationToken()
+        token.cancel()
+
+        with manager.call_cancellation(token):
+            with pytest.raises(JobCancelled):
+                manager.run_job(JobRequest(job_type=JobType.FILE_INGEST), Mock())
+
+        repo.create_job.assert_not_called()
+
+    def test_another_thread_does_not_see_it(self, repo):
+        """Two users' live calls on one engine: cancelling one must not stop the other."""
+        import threading
+        from app.core.jobs.domain.entities import CancellationToken
+        manager = JobManager(repo)
+        token = CancellationToken()
+        token.cancel()
+        results = []
+
+        with manager.call_cancellation(token):
+            other = threading.Thread(target=lambda: results.append(
+                manager.run_job(JobRequest(job_type=JobType.FILE_INGEST), lambda: "ran")))
+            other.start()
+            other.join()
+
+        assert results == ["ran"]
+
+    def test_it_wins_over_the_ambient_token_and_is_restored_after(self, repo):
+        from app.core.jobs.domain.entities import CancellationToken
+        from app.core.jobs.service.manager import _call_token
+        manager = JobManager(repo)
+        stopped = CancellationToken()
+        stopped.cancel()
+
+        with manager.cancellation(stopped):
+            with manager.call_cancellation(CancellationToken()):
+                assert manager.run_job(JobRequest(job_type=JobType.FILE_INGEST), lambda: "ran") == "ran"
+
+        assert _call_token.get() is None

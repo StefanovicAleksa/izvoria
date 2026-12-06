@@ -288,6 +288,76 @@ class TestReportRequests:
         assert bridge.send_chat("hello", uuid.uuid4(), ChatMode.SINGLE_PASS) is None
 
 
+class TestLiveCancel:
+    """
+    Cancel for a mistyped question, search or outline. Like a report's Stop it reaches the gateway directly from
+    the GUI thread, because the worker is busy with the call being stopped; the request then ends with
+    `cancelled`, never `failed`, so the view can hand the text back instead of showing an error.
+    """
+
+    @pytest.fixture
+    def slow_bridge(self, bridge, stub_gateway):
+        bridge.boot()
+        wait_for(bridge.booted)
+        stub_gateway._latency = 30.0   # long enough that only a cancel can end the call within the test
+        return bridge
+
+    @pytest.mark.parametrize("start", [
+        lambda b: b.send_chat("mistyped", SESSION_ID, ChatMode.SINGLE_PASS, 5),
+        lambda b: b.run_search("mistyped", SearchMode.STANDARD, 5),
+        lambda b: b.plan_report("mistyped", ReportMode.DEEP),
+    ], ids=["chat", "search", "report outline"])
+    def test_a_live_request_ends_cancelled_not_failed(self, slow_bridge, start):
+        failures = []
+        slow_bridge.failed.connect(lambda *args: failures.append(args))
+        request_id = start(slow_bridge)
+        assert slow_bridge.live_request() == request_id
+
+        assert slow_bridge.request_live_cancel() is True
+        (cancelled_id,) = wait_for(slow_bridge.cancelled)
+
+        assert cancelled_id == request_id
+        assert failures == []
+        assert slow_bridge.is_busy is False
+        assert slow_bridge.status is ApplianceStatus.READY
+
+    def test_the_cancel_reaches_the_gateway_while_the_call_is_still_pending(self, bridge, stub_gateway):
+        bridge._status = ApplianceStatus.READY
+        bridge.run_search("q", SearchMode.STANDARD, 5)
+        calls = []
+        stub_gateway.request_live_cancel = lambda: calls.append("cancel") or True
+
+        assert bridge.request_live_cancel() is True
+        assert calls == ["cancel"]
+        assert bridge.is_busy is True
+
+    def test_nothing_is_cancelled_when_no_live_request_runs(self, bridge, stub_gateway):
+        calls = []
+        stub_gateway.request_live_cancel = lambda: calls.append("cancel") or True
+
+        assert bridge.request_live_cancel() is False
+        assert calls == []
+
+    def test_a_report_run_is_not_a_live_request(self, bridge):
+        """A running report has its own Stop, which keeps what it has written; Cancel must not reach it."""
+        bridge._status = ApplianceStatus.READY
+        bridge.run_report(object(), ReportMode.DEEP)
+
+        assert bridge.live_request() is None
+        assert bridge.request_live_cancel() is False
+
+    def test_the_appliance_answers_again_after_a_cancel(self, slow_bridge, stub_gateway):
+        slow_bridge.run_search("mistyped", SearchMode.STANDARD, 5)
+        slow_bridge.request_live_cancel()
+        wait_for(slow_bridge.cancelled)
+
+        stub_gateway._latency = 0.0
+        request_id = slow_bridge.run_search("fixed", SearchMode.STANDARD, 5)
+        replied_id, outcome = wait_for(slow_bridge.searchFinished)
+
+        assert (replied_id, outcome.query) == (request_id, "fixed")
+
+
 class TestHistoryReads:
     """
     History runs on its own thread: an ingestion or report holds the worker for hours, and picking up an

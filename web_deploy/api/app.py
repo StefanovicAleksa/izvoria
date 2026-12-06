@@ -185,6 +185,12 @@ def create_app(host: IEngineHost, settings: ApiSettings, queue: IngestQueue,
         return StreamingResponse(stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    async def cancel_run(request: Request, principal: Principal) -> Response:
+        """Stops the user's own live run (chat, search, scoping) at its next step. A generation already under way
+        finishes first and is thrown away; the run then ends with an error of kind "cancelled"."""
+        run = runs.get(request.path_params["run_id"], principal)
+        return JSONResponse({"cancelling": run.cancel()})
+
     # ---------- live: chat & search ----------
 
     async def chat(request: Request, principal: Principal) -> Response:
@@ -209,7 +215,7 @@ def create_app(host: IEngineHost, settings: ApiSettings, queue: IngestQueue,
                         query, session_id=session_id, owner_id=principal.user_id))
             return {"session_id": str(session_id), "message": message}
 
-        runner.submit(run, work, language)
+        runner.submit(run, work, language, cancellable=True)
         return started(run)
 
     async def search(request: Request, principal: Principal) -> Response:
@@ -230,7 +236,7 @@ def create_app(host: IEngineHost, settings: ApiSettings, queue: IngestQueue,
                 result = call(query, owner_id=principal.user_id)
             return mapping.search_outcome(host, result, mode)
 
-        runner.submit(run, work, language)
+        runner.submit(run, work, language, cancellable=True)
         return started(run)
 
     async def evidence(request: Request, principal: Principal) -> Response:
@@ -303,7 +309,7 @@ def create_app(host: IEngineHost, settings: ApiSettings, queue: IngestQueue,
                 proposal = engine.propose_research_plan(topic, session_id, owner_id=principal.user_id)
             return mapping.proposal(proposal)
 
-        runner.submit(run, work, language)
+        runner.submit(run, work, language, cancellable=True)
         return started(run)
 
     async def reports(request: Request, principal: Principal) -> Response:
@@ -537,6 +543,7 @@ def create_app(host: IEngineHost, settings: ApiSettings, queue: IngestQueue,
             r("/api/languages", languages, ["GET"]),
             r("/api/runs", list_runs, ["GET"]),
             r("/api/runs/{run_id}/events", run_events, ["GET"]),
+            r("/api/runs/{run_id}/cancel", cancel_run, ["POST"]),
             r("/api/chat", chat, ["POST"]),
             r("/api/search", search, ["POST"]),
             r("/api/evidence", evidence, ["POST"]),

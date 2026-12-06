@@ -7,6 +7,7 @@ import time
 import uuid
 import gc
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, Union
@@ -23,7 +24,7 @@ from app.engine.domain.interfaces import IIzvoriaEngine
 from app.engine.domain.enums import EngineState
 from app.engine.domain.entities import IngestionReport, StorageCompactionReport
 from app.engine.exceptions.base import EngineError
-from app.engine.exceptions.lifecycle import EngineOfflineError, EngineBusyError
+from app.engine.exceptions.lifecycle import EngineOfflineError, EngineBusyError, LiveCallCancelled
 from app.engine.utils.error_mapper import map_engine_error
 from app.engine.utils.conversation_history import build_conversation_history, history_chunks_newest_first
 
@@ -72,6 +73,27 @@ from app.orchestration.domain.entities import PhaseBatchResult, ReasonedChatResp
 
 logger = logging.getLogger(__name__)
 
+
+
+# The token a caller asked live calls in this context to use (live_cancel_scope), and the token of the live call
+# running in this context. Per context, not per engine: a concurrent engine runs many users' calls at once.
+_requested_live_token: ContextVar[Optional[CancellationToken]] = ContextVar("izvoria_requested_live_token",
+                                                                             default=None)
+_current_live_token: ContextVar[Optional[CancellationToken]] = ContextVar("izvoria_current_live_token", default=None)
+
+
+@contextmanager
+def live_cancel_scope(token: CancellationToken):
+    """
+    Live calls made inside this block (search, chat, reasoned chat, report scoping) stop when `token` is cancelled:
+    at their next step, with LiveCallCancelled, recording nothing. How a caller that serves many users on one
+    engine (the hosted API) cancels one request; a one-call-at-a-time engine also has cancel_live().
+    """
+    reset = _requested_live_token.set(token)
+    try:
+        yield
+    finally:
+        _requested_live_token.reset(reset)
 
 class IzvoriaEngine(IIzvoriaEngine):
     """
@@ -150,6 +172,9 @@ class IzvoriaEngine(IIzvoriaEngine):
         # Live cancellation tokens, keyed by report id. Guarded by the same lock as the state, and set
         # from whichever thread asked to stop -- never from the one running the report.
         self._research_cancels: Dict[uuid.UUID, CancellationToken] = {}
+        # The running live call's stop signal (cancel_live). Only on an engine that runs one live call at a time:
+        # the job manager's ambient token is one per engine, so concurrent requests would cancel each other.
+        self._live_cancel: Optional[CancellationToken] = None
 
     # ==========================================
     # LIFECYCLE MANAGEMENT
@@ -229,15 +254,71 @@ class IzvoriaEngine(IIzvoriaEngine):
 
     @contextmanager
     def _live_call(self):
-        """Admits a live call (search, chat, reasoned chat, report scoping) and counts it while it runs."""
+        """
+        Admits a live call (search, chat, reasoned chat, report scoping) and counts it while it runs.
+
+        Every live call has a cancel token: the caller's (live_cancel_scope) or its own. It is the job manager's
+        token for this context, so every job not yet started raises JobCancelled once it is cancelled. On a
+        one-call-at-a-time engine it is also the batch-wide ambient token, which cancel_live() reaches.
+        """
         self._enforce_online_state()
+        token = _requested_live_token.get() or CancellationToken()
         with self._state_lock:
             self._inflight += 1
+            if not self._concurrent:
+                self._live_cancel = token
+        current = _current_live_token.set(token)
         try:
-            yield
+            jobs = self._job_manager
+            ambient = jobs.cancellation(token) if jobs is not None and not self._concurrent else nullcontext()
+            scoped = jobs.call_cancellation(token) if jobs is not None else nullcontext()
+            with ambient, scoped:
+                yield
         finally:
+            _current_live_token.reset(current)
             with self._state_lock:
                 self._inflight -= 1
+                if self._live_cancel is token:
+                    self._live_cancel = None
+
+    def cancel_live(self) -> bool:
+        """
+        Stops the live call in progress (search, chat, reasoned chat or report scoping), and says whether one was
+        running. Safe from any thread: it only sets an Event.
+
+        The call stops at its next step. A generation already under way finishes first (llama.cpp's call cannot
+        be interrupted), but its answer is thrown away and nothing is recorded. Never on a concurrent engine,
+        which runs many calls at once: cancel one there through the token given to live_cancel_scope.
+        """
+        with self._state_lock:
+            token = self._live_cancel
+        if token is None:
+            return False
+        logger.info("Cancelling the live call in progress at its next step.")
+        token.cancel()
+        return True
+
+    @staticmethod
+    def _live_cancelled() -> bool:
+        token = _current_live_token.get()
+        return token is not None and token.is_cancelled
+
+    def _check_live_cancelled(self, what: str) -> None:
+        """Raised after the pipeline returns too: a cancel during its last step must still drop the result."""
+        if self._live_cancelled():
+            raise LiveCallCancelled(f"{what} was cancelled.")
+
+    def _live_failure(self, e: Exception, context: str) -> EngineError:
+        """
+        The exception a failed live call raises. A cancelled one is LiveCallCancelled whatever the pipeline wrapped
+        JobCancelled in, and keeps the warm models: it stopped between steps, so nothing was left half-held.
+        """
+        if isinstance(e, LiveCallCancelled):
+            return e
+        if self._live_cancelled():
+            return LiveCallCancelled(f"{context} was cancelled.", original_exception=e)
+        self._release_models_after_failure()
+        return map_engine_error(e, context=context)
 
     # ==========================================
     # VRAM ORCHESTRATION GUARDS
@@ -468,10 +549,10 @@ class IzvoriaEngine(IIzvoriaEngine):
             try:
                 search_id = uuid.uuid4()
                 result = self._live_pipeline.execute_search(search_id, query)
+                self._check_live_cancelled("Standard Search")
                 self._resolve_physical_paths(result)
             except Exception as e:
-                self._release_models_after_failure()
-                raise map_engine_error(e, context=f"Standard Search [{query.prompt}]")
+                raise self._live_failure(e, f"Standard Search [{query.prompt}]")
             self._record_search(query, SearchHistoryMode.STANDARD, result, owner_id)
             return result
 
@@ -480,10 +561,10 @@ class IzvoriaEngine(IIzvoriaEngine):
             try:
                 search_id = uuid.uuid4()
                 result = self._live_verified_pipeline.execute_verified_search(search_id, query)
+                self._check_live_cancelled("Verified Search")
                 self._resolve_physical_paths(result)
             except Exception as e:
-                self._release_models_after_failure()
-                raise map_engine_error(e, context=f"Verified Search [{query.prompt}]")
+                raise self._live_failure(e, f"Verified Search [{query.prompt}]")
             self._record_search(query, SearchHistoryMode.VERIFIED, result, owner_id)
             return result
 
@@ -526,6 +607,7 @@ class IzvoriaEngine(IIzvoriaEngine):
             search_id = uuid.uuid4()
             if session_id is None:
                 result = self._live_qa_pipeline.execute_chat(search_id, query)
+                self._check_live_cancelled("Chat")
                 self._resolve_citation_paths(result)
                 return result
 
@@ -534,6 +616,7 @@ class IzvoriaEngine(IIzvoriaEngine):
             chat_result = self._live_qa_pipeline.execute_conversation_chat(
                 search_id, query, history, self._session_memory_api.format_prior_context(turns)
             )
+            self._check_live_cancelled("Chat")
             self._session_memory_api.record_turn(
                 session_id, query.prompt, chat_result.qa_response.generated_answer,
                 mode=SessionTurnMode.CHAT,
@@ -545,8 +628,7 @@ class IzvoriaEngine(IIzvoriaEngine):
             self._resolve_citation_paths(chat_result.qa_response)
             return chat_result.qa_response
         except Exception as e:
-            self._release_models_after_failure()
-            raise map_engine_error(e, context=f"Chat QA Generation [{query.prompt}]")
+            raise self._live_failure(e, f"Chat QA Generation [{query.prompt}]")
 
     def chat_reasoned(self, session_id: uuid.UUID, query: SearchQuery,
                       owner_id: Optional[str] = None) -> ReasonedChatResponse:
@@ -568,6 +650,7 @@ class IzvoriaEngine(IIzvoriaEngine):
                 prior_session_context=self._session_memory_api.format_prior_context(turns),
                 seed_chunks=history_chunks_newest_first(history)
             )
+            self._check_live_cancelled("Reasoned Answer")
 
             if result.qa_response is not None:
                 self._resolve_citation_paths(result.qa_response)
@@ -588,8 +671,7 @@ class IzvoriaEngine(IIzvoriaEngine):
 
             return result
         except Exception as e:
-            self._release_models_after_failure()
-            raise map_engine_error(e, context=f"Reasoned Answer [{query.prompt}]")
+            raise self._live_failure(e, f"Reasoned Answer [{query.prompt}]")
 
     # ==========================================
     # DEEP RESEARCH REPORT MODE
@@ -680,6 +762,11 @@ class IzvoriaEngine(IIzvoriaEngine):
 
         try:
             report = self._research_report_pipeline.propose_plan(topic, session_id, source_id_filter)
+            if self._live_cancelled():
+                # Scoping finished during its last step: the outline exists but nobody wants it. Marked
+                # cancelled rather than left awaiting an approval that will never come.
+                self._report_api.set_status(report.id, ReportStatus.CANCELLED)
+                raise LiveCallCancelled("Proposing a research plan was cancelled.")
             if owner_id is not None:
                 self._report_api.set_owner(report.id, owner_id)
             expected_job_count, estimated_minutes = self.plan_cost(report.plan)
@@ -692,8 +779,7 @@ class IzvoriaEngine(IIzvoriaEngine):
                 estimated_minutes=estimated_minutes,
             )
         except Exception as e:
-            self._release_models_after_failure()
-            raise map_engine_error(e, context=f"Proposing a research plan for [{topic}]")
+            raise self._live_failure(e, f"Proposing a research plan for [{topic}]")
 
     @classmethod
     def plan_cost(cls, plan: ResearchPlan) -> Tuple[int, int]:

@@ -42,6 +42,7 @@ class SearchView(QWidget):
     searchRequested = Signal(str, object, int)   # prompt, SearchMode, limit
     savedSearchChosen = Signal(object)           # record_id
     savedSearchDeleteRequested = Signal(object)  # record_id
+    cancelRequested = Signal()                   # stop the search in flight
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -107,6 +108,13 @@ class SearchView(QWidget):
         self._button.clicked.connect(self._on_search)
         controls.addWidget(self._button)
 
+        self._cancel = QPushButton()
+        tl.text(self._cancel, "Cancel")
+        tl.tooltip(self._cancel, "Stop this search (Esc). Your words stay in the box to edit.")
+        self._cancel.clicked.connect(self._on_cancel)
+        self._cancel.setVisible(False)
+        controls.addWidget(self._cancel)
+
         layout.addLayout(controls)
 
         saved_row = QHBoxLayout()
@@ -166,6 +174,28 @@ class SearchView(QWidget):
         self._input.setEnabled(not busy)
         self._run_again.setEnabled(not busy)
         tl.text(self._button, "Searching…" if busy else "Search")
+
+    def set_cancellable(self, cancellable: bool) -> None:
+        """Shows Cancel while this view's search is in flight (the bridge accepted it), hides it after."""
+        self._cancel.setVisible(cancellable)
+        self._cancel.setEnabled(True)
+        tl.text(self._cancel, "Cancel")
+
+    def cancel(self) -> None:
+        """Esc: the same as clicking Cancel, if there is anything to cancel."""
+        if self._cancel.isVisible() and self._cancel.isEnabled():
+            self._on_cancel()
+
+    def show_cancelled(self) -> None:
+        """The search was stopped: whatever was on screen stays, and the query is still in the box to edit."""
+        tl.text(self._summary, "Search cancelled.")
+        self._input.setFocus()
+        self._input.selectAll()
+
+    def _on_cancel(self) -> None:
+        self._cancel.setEnabled(False)
+        tl.text(self._cancel, "Cancelling…")
+        self.cancelRequested.emit()
 
     def set_saved_searches(self, records: List[SearchRecordRef]) -> None:
         self._records = list(records)

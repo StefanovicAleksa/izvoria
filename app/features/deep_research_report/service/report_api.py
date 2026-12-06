@@ -22,9 +22,10 @@ from app.features.deep_research_report.domain.interfaces import (
     IReportFileStore, IReportLlmAdapter, IReportRepository,
 )
 from app.features.deep_research_report.utils import markdown_renderer
+from app.features.deep_research_report.exceptions.pipeline import JSONPlanParseError
 from app.features.deep_research_report.utils.error_mapper import map_report_error
 from app.features.deep_research_report.utils.evidence_bank import (
-    build_bank_index, build_section_digest, chunks_for_section, pack_section_evidence,
+    assign_by_provenance, build_section_digest, chunks_for_section, fit_bank_index, pack_section_evidence,
 )
 from app.features.deep_research_report.utils.titles import clean_title
 from app.features.deep_research_report.utils.query_log import (
@@ -189,10 +190,28 @@ class ReportAuthoringAPI:
         try:
             loaded_model = self._acquire()
             try:
-                assignment = self._adapter.optimize_outline(
-                    loaded_model, plan, build_bank_index(evidence), format_attempts(asked or []),
-                    has_documents=any(entry.anchor_kind is not AnchorKind.TIME for entry in evidence)
+                asked_block = format_attempts(asked or [])
+                has_documents = any(entry.anchor_kind is not AnchorKind.TIME for entry in evidence)
+                budget = self._adapter.get_outline_index_budget(loaded_model, plan, asked_block, has_documents)
+                bank_index, left_out = fit_bank_index(
+                    evidence, budget, lambda text: self._adapter.count_tokens(loaded_model, text)
                 )
+                if left_out:
+                    logger.warning(
+                        f"Report {plan.report_id}: the evidence index did not fit the window; {left_out} of "
+                        f"{len(evidence)} excerpt(s) (sweep hits first) were left out of the outline pass."
+                    )
+                assignment = self._adapter.optimize_outline(
+                    loaded_model, plan, bank_index, asked_block, has_documents=has_documents
+                )
+            except JSONPlanParseError as e:
+                # The model answered, but not usably (cut off, or not JSON). Its assignment is lost; the search's
+                # is not. A model or GPU failure is not caught here and still fails the pass.
+                logger.error(
+                    f"Outline optimisation for report {plan.report_id} gave no usable reply; assigning each "
+                    f"excerpt to the section whose question found it. {e}"
+                )
+                assignment = OutlineAssignment(sections=assign_by_provenance(plan, evidence), follow_ups=[])
             finally:
                 self._release(loaded_model, release_after)
 

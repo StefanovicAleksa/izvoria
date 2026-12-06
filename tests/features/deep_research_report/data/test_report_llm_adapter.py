@@ -308,6 +308,35 @@ class TestOptimizeOutline:
         assert {s.key for s in assignment.uncovered} == {"s2", "s3"}
 
 
+class TestOutlineReplyBudget:
+    """The outline reply lists document numbers per section, so it gets its own budget, and a cut-off says so."""
+
+    @staticmethod
+    def _plan():
+        return ResearchPlan(report_id=uuid.uuid4(), topic="t",
+                            sections=[OutlineSection(key="s1", title="A", order_index=0)])
+
+    @patch("app.features.deep_research_report.data.report_llm_adapter.chat_completion")
+    def test_the_outline_pass_uses_its_own_budget(self, mock_chat, adapter, model):
+        from app.core.config import settings
+        mock_chat.return_value = _reply(json.dumps({"sections": [{"key": "s1", "title": "A", "doc_numbers": [1]}]}))
+
+        adapter.optimize_outline(model, self._plan(), "[Doc 1] ...", "")
+
+        assert mock_chat.call_args.kwargs["max_tokens"] == settings.REPORT_OUTLINE_MAX_TOKENS
+        assert settings.REPORT_OUTLINE_MAX_TOKENS > settings.REPORT_PLAN_MAX_TOKENS
+
+    @patch("app.features.deep_research_report.data.report_llm_adapter.chat_completion")
+    def test_a_reply_cut_off_at_the_budget_is_named_as_such(self, mock_chat, adapter, model):
+        mock_chat.return_value = {"choices": [{
+            "message": {"content": '{"sections": [{"key": "s1", "title": "A", "doc_numbers": [1, 2, 3, 4, 5'},
+            "finish_reason": "length",
+        }]}
+
+        with pytest.raises(JSONPlanParseError, match="cut off at max_tokens"):
+            adapter.optimize_outline(model, self._plan(), "[Doc 1] ...", "")
+
+
 class TestWriteSection:
     def _section(self):
         return OutlineSection(key="s1", title="Handling", order_index=0, brief="How it was handled.")
@@ -406,3 +435,126 @@ class TestReportLanguage:
             adapter.scope(model, "topic", _corpus())
 
         assert "<OUTPUT_LANGUAGE>" not in _messages(mock_chat)[0]["content"]
+
+
+def _cut(content: str) -> dict:
+    """A reply that stopped at max_tokens."""
+    return {"choices": [{"message": {"content": content}, "finish_reason": "length"}]}
+
+
+def _done(content: str) -> dict:
+    return {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+
+
+_CHAT = "app.features.deep_research_report.data.report_llm_adapter.chat_completion"
+
+
+class TestCutOffProse:
+    """A section or summary never ships cut off: it is written again with twice the room, then trimmed."""
+
+    @staticmethod
+    def _write(adapter, model):
+        return adapter.write_section(model, "topic", OutlineSection(key="s1", title="Prep", order_index=0),
+                                     "[Doc 1] ...", [1], "")
+
+    @patch(_CHAT)
+    def test_a_cut_off_section_is_written_again_with_twice_the_room(self, mock_chat, adapter, model):
+        from app.core.config import settings
+        mock_chat.side_effect = [_cut("Prep starts on the daily chart [Doc 1]. Then the prof"),
+                                 _done("Prep starts on the daily chart [Doc 1]. Then the profile [Doc 1].")]
+
+        assert self._write(adapter, model) == "Prep starts on the daily chart [Doc 1]. Then the profile [Doc 1]."
+        assert [c.kwargs["max_tokens"] for c in mock_chat.call_args_list] == [
+            settings.REPORT_SECTION_MAX_TOKENS, 2 * settings.REPORT_SECTION_MAX_TOKENS]
+
+    @patch(_CHAT)
+    def test_cut_off_twice_keeps_only_complete_sentences(self, mock_chat, adapter, model):
+        mock_chat.side_effect = [_cut("A [Doc 1]. B"), _cut("Prep starts on the daily chart [Doc 1]. Then the prof")]
+
+        assert self._write(adapter, model) == "Prep starts on the daily chart [Doc 1]."
+
+    @patch(_CHAT)
+    def test_a_finished_section_costs_one_call(self, mock_chat, adapter, model):
+        mock_chat.return_value = _done("Done [Doc 1].")
+
+        assert self._write(adapter, model) == "Done [Doc 1]."
+        assert mock_chat.call_count == 1
+
+    @patch(_CHAT)
+    def test_the_summary_is_held_to_the_same_rule(self, mock_chat, adapter, model):
+        mock_chat.side_effect = [_cut("x"), _cut("The report finds two levels [Doc 2]. It also")]
+
+        assert adapter.write_summary(model, "topic", "digest", [2]) == "The report finds two levels [Doc 2]."
+
+    def test_the_section_budget_leaves_room_for_the_longer_retry(self, adapter, model, monkeypatch):
+        from app.core.config import settings
+        monkeypatch.setattr(settings, "REPORT_SECTION_EVIDENCE_TOKENS", 10**9)
+        model.model_instance.n_ctx.return_value = 20_000
+        section = OutlineSection(key="s1", title="T", order_index=0)
+
+        budget = adapter.get_section_token_budget(model, section, "topic")
+
+        fixed = 10   # the fixture's tokenizer counts every text as 10 tokens
+        assert budget == 20_000 - fixed - 2 * settings.REPORT_SECTION_MAX_TOKENS - adapter.TEMPLATE_MARGIN_TOKENS
+
+
+class TestCutOffScoping:
+    _FULL = json.dumps({"title": "Levels", "sections": [{"key": "s1", "title": "Prep"}],
+                        "sub_questions": [{"section_key": "s1", "text": "how is the day prepared"}]})
+
+    @patch(_CHAT)
+    def test_a_cut_off_plan_is_asked_again_with_twice_the_room(self, mock_chat, adapter, model):
+        from app.core.config import settings
+        mock_chat.side_effect = [_cut('{"title": "Levels", "sections": [{"key": "s1", "ti'), _done(self._FULL)]
+
+        plan = adapter.scope(model, "topic", _corpus())
+
+        assert [q.text for q in plan.sub_questions] == ["how is the day prepared"]
+        assert [c.kwargs["max_tokens"] for c in mock_chat.call_args_list] == [
+            settings.REPORT_PLAN_MAX_TOKENS, 2 * settings.REPORT_PLAN_MAX_TOKENS]
+
+    @patch(_CHAT)
+    def test_cut_off_twice_keeps_the_sections_and_questions_it_finished(self, mock_chat, adapter, model):
+        partial = ('{"title": "Levels", "sections": [{"key": "s1", "title": "Prep"}, {"key": "s2", '
+                   '"title": "Positioning"}], "sub_questions": [{"section_key": "s1", "text": "how is the '
+                   'day prepared"}, {"section_key": "s2", "text": "who is trap')
+        mock_chat.side_effect = [_cut(partial[:40]), _cut(partial)]
+
+        plan = adapter.scope(model, "topic", _corpus())
+
+        assert [s.title for s in plan.sections] == ["Prep", "Positioning"]
+        assert [q.text for q in plan.sub_questions] == ["how is the day prepared"]
+
+    @patch(_CHAT)
+    def test_nothing_finished_still_fails_closed(self, mock_chat, adapter, model):
+        mock_chat.side_effect = [_cut('{"title": "Lev'), _cut('{"title": "Levels", "sections": [{"key": "s1", "ti')]
+
+        with pytest.raises(JSONPlanParseError, match="cut off"):
+            adapter.scope(model, "topic", _corpus())
+
+    @patch(_CHAT)
+    def test_a_large_library_is_listed_only_up_to_the_cap(self, mock_chat, adapter, model, monkeypatch):
+        from app.core.config import settings
+        monkeypatch.setattr(settings, "REPORT_SCOPE_MAX_LISTED_SOURCES", 3)
+        corpus = CorpusDigest(indexed_source_count=10, indexed_chunk_count=100, sources=[
+            IndexedSource(source_id=uuid.uuid4(), name=f"Lecture {n}", chunk_count=10) for n in range(10)])
+        mock_chat.return_value = _done(self._FULL)
+
+        adapter.scope(model, "topic", corpus)
+
+        user = _messages(mock_chat)[1]["content"]
+        assert "Lecture 2" in user and "Lecture 3" not in user
+        assert "and 7 more source(s)" in user
+        assert "10 indexed recording(s)" in user
+
+
+class TestOutlineIndexBudget:
+    def test_the_index_gets_the_window_less_the_prompt_around_it_and_the_reply(self, adapter, model):
+        from app.core.config import settings
+        plan = ResearchPlan(report_id=uuid.uuid4(), topic="t",
+                            sections=[OutlineSection(key="s1", title="A", order_index=0)])
+
+        budget = adapter.get_outline_index_budget(model, plan)
+
+        fixed = 2 * 10   # system + user message, 10 tokens each with the fixture's tokenizer
+        assert budget == 131072 - fixed - settings.REPORT_OUTLINE_MAX_TOKENS - adapter.TEMPLATE_MARGIN_TOKENS

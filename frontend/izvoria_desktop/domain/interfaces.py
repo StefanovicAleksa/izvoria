@@ -34,7 +34,8 @@ class IEngineGateway(ABC):
     Implementations must be callable from a single background worker thread only. They are not
     required to be thread-safe, because every call is serialized onto one thread by design: the
     VRAM pool holds one model at a time, so concurrent calls would collide rather than queue.
-    Two exceptions: request_report_cancel (GUI thread) and the history methods (reader thread),
+    Two exceptions: the cancels, request_report_cancel and request_live_cancel (GUI thread), and the
+    history methods (reader thread),
     neither of which touches a model.
 
     Implementations raise only the desktop exception hierarchy
@@ -189,6 +190,17 @@ class IEngineGateway(ABC):
         Called DIRECTLY from the GUI thread, not through the worker: the worker is busy running the very
         report this is trying to stop, so a queued call would sit behind it for the full run. Safe because
         the engine only sets a threading.Event here -- no model, no database, no blocking.
+        """
+        pass
+
+    @abstractmethod
+    def request_live_cancel(self) -> bool:
+        """
+        Asks the chat, search or report outline in progress to stop, returning whether one was running.
+
+        Called DIRECTLY from the GUI thread, like request_report_cancel and for the same reason. The call stops at
+        its next step (an answer already being written finishes first, then is dropped) and then raises
+        RequestCancelledError. Only sets a flag; never raises.
         """
         pass
 

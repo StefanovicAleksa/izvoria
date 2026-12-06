@@ -332,3 +332,169 @@ class TestBuildSectionDigest:
 ])
 def test_format_timestamp(seconds, expected):
     assert format_timestamp(seconds) == expected
+
+
+class TestAssignByProvenance:
+    """The fallback assignment when the outline pass gives no usable reply: the search's own, by question."""
+
+    @staticmethod
+    def _entry(number, found_by, origin=None):
+        import uuid
+        from app.features.deep_research_report.domain.entities import EvidenceEntry
+        from app.features.deep_research_report.domain.enums import EvidenceOrigin
+        return EvidenceEntry(doc_number=number, chunk_id=uuid.uuid4(), source_id=uuid.uuid4(), source_name="S",
+                             start_sec=0.0, end_sec=1.0, found_by=found_by,
+                             origin=origin or EvidenceOrigin.FAN_OUT)
+
+    def test_each_excerpt_goes_to_the_section_whose_question_found_it(self):
+        import uuid
+        from app.features.deep_research_report.domain.entities import OutlineSection, ResearchPlan, SubQuestion
+        from app.features.deep_research_report.domain.enums import EvidenceOrigin
+        from app.features.deep_research_report.utils.evidence_bank import assign_by_provenance
+        plan = ResearchPlan(
+            report_id=uuid.uuid4(), topic="t",
+            sections=[OutlineSection(key="s1", title="A", order_index=0),
+                      OutlineSection(key="s2", title="B", order_index=1),
+                      OutlineSection(key="s3", title="C", order_index=2)],
+            sub_questions=[SubQuestion(text="q1", section_key="s1"), SubQuestion(text="q1b", section_key="s1"),
+                           SubQuestion(text="q2", section_key="s2"), SubQuestion(text="q3", section_key="s3")],
+        )
+        evidence = [
+            self._entry(4, "q1b"), self._entry(1, "q1"), self._entry(2, "q2"),
+            self._entry(3, None, EvidenceOrigin.SWEEP), self._entry(5, None, EvidenceOrigin.NEIGHBOR),
+            self._entry(6, "a follow-up no sub-question asked"),
+        ]
+
+        sections = assign_by_provenance(plan, evidence)
+
+        assert [(s.key, s.evidence_doc_numbers) for s in sections] == [("s1", [1, 4]), ("s2", [2]), ("s3", [])]
+
+
+def _bank_entry(number, origin, rerank=None, digest="d"):
+    import uuid
+    from app.features.deep_research_report.domain.entities import EvidenceEntry
+    return EvidenceEntry(doc_number=number, chunk_id=uuid.uuid4(), source_id=uuid.uuid4(), source_name="S",
+                         start_sec=0.0, end_sec=1.0, origin=origin, rerank_score=rerank, digest=digest)
+
+
+class TestFitBankIndex:
+    """The outline call's input guard: the index is cut to what the window leaves, never overflowing it."""
+
+    @staticmethod
+    def _count(text):
+        return len(text)   # one "token" per character keeps the arithmetic visible
+
+    def test_a_bank_that_fits_is_shown_whole(self):
+        from app.features.deep_research_report.domain.enums import EvidenceOrigin
+        from app.features.deep_research_report.utils.evidence_bank import build_bank_index, fit_bank_index
+        entries = [_bank_entry(1, EvidenceOrigin.FAN_OUT), _bank_entry(2, EvidenceOrigin.SWEEP)]
+
+        index, left_out = fit_bank_index(entries, 10_000, self._count)
+
+        assert (index, left_out) == (build_bank_index(entries), 0)
+
+    def test_sweep_hits_go_first_then_neighbours_then_the_weakest_question_hits(self):
+        from app.features.deep_research_report.domain.enums import EvidenceOrigin
+        from app.features.deep_research_report.utils.evidence_bank import bank_index_line, fit_bank_index
+        entries = [
+            _bank_entry(1, EvidenceOrigin.SWEEP),
+            _bank_entry(2, EvidenceOrigin.FAN_OUT, rerank=0.2),
+            _bank_entry(3, EvidenceOrigin.NEIGHBOR),
+            _bank_entry(4, EvidenceOrigin.FAN_OUT, rerank=0.9),
+            _bank_entry(5, EvidenceOrigin.FAN_OUT, rerank=-1.5),
+        ]
+        line = len(bank_index_line(entries[0])) + 1   # every line is the same length here
+
+        index, left_out = fit_bank_index(entries, 3 * line, self._count)
+
+        assert left_out == 2
+        # The three best question hits survive, in reading order; the sweep hit and the neighbour do not
+        assert [l.split("]")[0] for l in index.split("\n")] == ["[Doc 2", "[Doc 4", "[Doc 5"]
+
+        index, _ = fit_bank_index(entries, 4 * line, self._count)
+        assert [l.split("]")[0] for l in index.split("\n")] == ["[Doc 2", "[Doc 3", "[Doc 4", "[Doc 5"]
+
+
+class TestEveryReportPromptFitsTheWindow:
+    """
+    The static half of the context guarantee: under the shipped settings, the biggest bank a report can gather,
+    the longest prompts around it and the replies' caps fit REPORT_AUTHORING_N_CTX. Raising a gathering or reply
+    setting past what the window holds fails here, not in a client's report. (The runtime half counts real tokens:
+    fit_bank_index and the section budget.)
+
+    Tokens are estimated at 3 characters each, well under English's ~4 and a safe bound for Serbian Latin; every
+    free-text field is taken at a generous length.
+    """
+
+    CHARS_PER_TOKEN = 3
+    TOPIC = "x" * 4000                 # a long pasted request
+    SOURCE_NAME = "n" * 200            # a long file name
+    LOCATION = "00:00:00–00:00:00, SPEAKER_00, SPEAKER_01, SPEAKER_02"
+
+    def _tokens(self, text: str) -> int:
+        return -(-len(text) // self.CHARS_PER_TOKEN)
+
+    def _sections_block(self):
+        from app.core.config import settings
+        return "\n".join(f"- [s{n}] {'t' * 120}: {'b' * 400}" for n in range(settings.REPORT_MAX_SECTIONS))
+
+    def test_the_outline_pass_fits_with_the_biggest_bank(self):
+        from app.core.config import settings
+        from app.features.deep_research_report.data.prompts import OUTLINE_USER_TEMPLATE, outline_system_prompt
+        from app.features.deep_research_report.utils.evidence_bank import DIGEST_CHARS, worst_case_bank_size
+        entries = worst_case_bank_size(settings)
+        line = f"[Doc {entries}] {self.SOURCE_NAME} ({self.LOCATION}): {'d' * DIGEST_CHARS}"
+        queries = settings.REPORT_MAX_SUB_QUESTIONS + (settings.REPORT_MAX_GATHER_ROUNDS - 1) * \
+            settings.REPORT_FOLLOWUP_QUERIES_PER_ROUND
+        asked = "\n".join(f"- {'q' * 300} -> NOTHING NEW" for _ in range(queries))
+
+        prompt = outline_system_prompt(True) + OUTLINE_USER_TEMPLATE.format(
+            topic=self.TOPIC, outline_block=self._sections_block(), bank_index="\n".join([line] * entries),
+            asked_block=asked)
+
+        assert self._tokens(prompt) + settings.REPORT_OUTLINE_MAX_TOKENS < settings.REPORT_AUTHORING_N_CTX
+
+    def test_a_section_write_and_its_retry_fit(self):
+        from app.core.config import settings
+        from app.features.deep_research_report.data.prompts import SECTION_USER_TEMPLATE, section_system_prompt
+        prompt = section_system_prompt(True) + SECTION_USER_TEMPLATE.format(
+            topic=self.TOPIC, section_title="t" * 120, section_brief="b" * 400,
+            outline_context=self._sections_block(), allowed_doc_numbers=", ".join(f"[Doc {n}]" for n in range(500)),
+            evidence_block="")
+
+        total = (self._tokens(prompt) + settings.REPORT_SECTION_EVIDENCE_TOKENS
+                 + 2 * settings.REPORT_SECTION_MAX_TOKENS)
+        assert total < settings.REPORT_AUTHORING_N_CTX
+
+    def test_the_summary_fits_over_every_written_section(self):
+        from app.core.config import settings
+        from app.features.deep_research_report.data.prompts import SUMMARY_SYSTEM_PROMPT, SUMMARY_USER_TEMPLATE
+        # Every section at its longest possible length (the retry's), in characters
+        digest = "s" * (settings.REPORT_MAX_SECTIONS * 2 * settings.REPORT_SECTION_MAX_TOKENS * self.CHARS_PER_TOKEN)
+        prompt = SUMMARY_SYSTEM_PROMPT + SUMMARY_USER_TEMPLATE.format(
+            topic=self.TOPIC, section_digest=digest, allowed_doc_numbers=", ".join(f"[Doc {n}]" for n in range(500)))
+
+        assert self._tokens(prompt) + 2 * settings.REPORT_SECTION_MAX_TOKENS < settings.REPORT_AUTHORING_N_CTX
+
+    def test_scoping_fits_over_a_large_library(self):
+        from app.core.config import settings
+        from app.features.deep_research_report.data.prompts import SCOPE_USER_TEMPLATE, scope_system_prompt
+        from app.features.deep_research_report.utils.evidence_bank import DIGEST_CHARS
+        overview = "\n".join(f"- {self.SOURCE_NAME} (999 excerpts, document, 999 page(s))"
+                             for _ in range(settings.REPORT_SCOPE_MAX_LISTED_SOURCES))
+        samples = "\n".join(f"- {'d' * DIGEST_CHARS}" for _ in range(20))
+        prompt = scope_system_prompt(True) + SCOPE_USER_TEMPLATE.format(
+            topic=self.TOPIC, corpus_overview=overview, sample_digests=samples)
+
+        assert self._tokens(prompt) + 2 * settings.REPORT_PLAN_MAX_TOKENS < settings.REPORT_AUTHORING_N_CTX
+
+    def test_the_worst_case_bank_follows_the_settings(self, monkeypatch):
+        from app.core.config import settings
+        from app.features.deep_research_report.utils.evidence_bank import worst_case_bank_size
+        for name, value in {"REPORT_MAX_SUB_QUESTIONS": 12, "REPORT_RERANK_TOP_N": 12, "REPORT_SWEEP_MAX_SOURCES": 50,
+                            "REPORT_SWEEP_PER_SOURCE": 3, "RAG_NEIGHBOR_EXPANSION_TOP_K": 3,
+                            "REPORT_FOLLOWUP_QUERIES_PER_ROUND": 6, "REPORT_MAX_GATHER_ROUNDS": 3}.items():
+            monkeypatch.setattr(settings, name, value)
+
+        # Round 1: 12 x 12 + 50 x 3 + 6 neighbours; rounds 2-3: 6 x 12 + 6 each
+        assert worst_case_bank_size(settings) == 300 + 2 * 78

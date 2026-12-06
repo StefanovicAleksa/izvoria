@@ -35,3 +35,8 @@ class EngineCallFailedError(DesktopError):
 class InvalidRequestError(DesktopError):
     """The request was rejected before reaching the engine (e.g. a blank prompt)."""
     pass
+
+
+class RequestCancelledError(DesktopError):
+    """The person cancelled a chat, a search or a report outline before it finished. Not a failure."""
+    pass

@@ -5,7 +5,8 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
 import { useNavigate, useParams } from "react-router-dom";
-import { api, followRun, runToCompletion } from "../api/client";
+import { api, followRun, isCancelled } from "../api/client";
+import { useLiveRun } from "../api/useLiveRun";
 import type { Evidence, OutlineSection, PlanDraft, ProgressEvent, ReportDocument, ReportRef } from "../api/types";
 import { ProgressBar, ProgressLine } from "../components/Controls";
 import { EvidenceCard, SourcePanel } from "../components/Evidence";
@@ -30,6 +31,8 @@ export function ReportView() {
   const { reportId } = useParams();
   const navigate = useNavigate();
   const [stage, setStage] = useState<Stage>({ kind: "topic" });
+  const scoping = useLiveRun();
+  const [note, setNote] = useState<string | null>(null);
   const [topic, setTopic] = useState("");
   const [mode, setMode] = useState<"deep" | "exhaustive">("deep");
   const [reports, setReports] = useState<ReportRef[]>([]);
@@ -90,16 +93,19 @@ export function ReportView() {
   const propose = async () => {
     if (!topic.trim()) return;
     setError(null);
+    setNote(null);
     setProgress([]);
     setStage({ kind: "scoping" });
     try {
-      const plan = await runToCompletion<PlanDraft>("/api/reports/plan", { topic, language: answerLanguage },
-                                                    (e) => setProgress((p) => [...p, e]));
+      const plan = await scoping.start<PlanDraft>("/api/reports/plan", { topic, language: answerLanguage },
+                                                  (e) => setProgress((p) => [...p, e]));
       navigate(`/reports/${plan.report_id}`, { replace: true });
       setStage({ kind: "plan", plan });
       refresh().catch(() => {});
     } catch (e: any) {
-      setError(e.message);
+      // A cancelled outline keeps its topic in the box, to edit and plan again
+      if (isCancelled(e)) setNote(t("Outline cancelled. Edit the topic and plan again."));
+      else setError(e.message);
       setStage({ kind: "topic" });
     }
   };
@@ -146,6 +152,7 @@ export function ReportView() {
       <section className="pane pane-main">
         <div className="page-header"><h2>{t("Research report")}</h2></div>
         {error && <p className="banner danger">{error}</p>}
+        {note && stage.kind === "topic" && <p className="subtle">{note}</p>}
 
         {stage.kind === "topic" && (
           <form onSubmit={(e) => { e.preventDefault(); propose(); }}>
@@ -172,7 +179,18 @@ export function ReportView() {
           </form>
         )}
 
-        {stage.kind === "scoping" && <ProgressLine events={progress} fallback="Scoping the topic…" />}
+        {stage.kind === "scoping" && (
+          <div className="row">
+            {scoping.cancelling
+              ? <ProgressLine events={[]} fallback="Cancelling… the step in progress finishes first." />
+              : <ProgressLine events={progress} fallback="Scoping the topic…" />}
+            <span className="spacer" />
+            <button type="button" onClick={scoping.cancel} disabled={scoping.cancelling}
+                    title={t("Stop proposing this outline (Esc)")}>
+              {t("Cancel")}
+            </button>
+          </div>
+        )}
 
         {stage.kind === "plan" && (
           <OutlineEditor plan={stage.plan} mode={mode} onMode={setMode} onWrite={write} />

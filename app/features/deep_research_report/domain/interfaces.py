@@ -52,6 +52,15 @@ class IReportLlmAdapter(IModelLoader, ABC):
         pass
 
     @abstractmethod
+    def get_outline_index_budget(self, model: LoadedModel, plan: ResearchPlan, asked_block: str = "",
+                                 has_documents: bool = False) -> int:
+        """
+        Tokens the bank index may take in the outline call: the window, less the prompt around the index and the
+        reply's REPORT_OUTLINE_MAX_TOKENS. The caller cuts the index to it, so the call cannot overflow.
+        """
+        pass
+
+    @abstractmethod
     def scope(self, model: LoadedModel, topic: str, corpus: CorpusDigest) -> ResearchPlan:
         """
         Proposes the outline and the sub-questions to research, given what the corpus actually holds.

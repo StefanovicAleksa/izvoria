@@ -7,7 +7,7 @@ import os
 import re
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.anchors.domain.enums import AnchorKind
 from app.core.language.service.language_api import get_language_pack
@@ -27,6 +27,7 @@ from app.features.deep_research_report.exceptions.pipeline import JSONPlanParseE
 from app.features.deep_research_report.utils.error_mapper import map_report_error
 from app.features.deep_research_report.utils.evidence_bank import format_timestamp
 from app.features.deep_research_report.utils.titles import clean_title
+from app.features.deep_research_report.utils.truncation import salvage_truncated_json, trim_to_last_sentence
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +99,8 @@ class LlamaCppReportAdapter(IReportLlmAdapter):
             fixed = self.count_tokens(model, get_language_pack().localize_prompt(section_system_prompt(has_documents)) + self._section_user_content(
                 topic, section, evidence_block="", allowed_doc_numbers=[], outline_context=""
             ))
-            available = llm.n_ctx() - fixed - settings.REPORT_SECTION_MAX_TOKENS - self.TEMPLATE_MARGIN_TOKENS
+            # Room for the reply's retry at twice the cap, not just the first try (see _complete)
+            available = llm.n_ctx() - fixed - 2 * settings.REPORT_SECTION_MAX_TOKENS - self.TEMPLATE_MARGIN_TOKENS
             return max(min(available, settings.REPORT_SECTION_EVIDENCE_TOKENS), 0)
         except Exception as e:
             raise map_report_error(e, context="Computing the section token budget") from e
@@ -121,7 +123,11 @@ class LlamaCppReportAdapter(IReportLlmAdapter):
                     sample_digests=self._sample_block(corpus),
                 )},
             ]
-            parsed = self._json_completion(model, messages, settings.REPORT_PLAN_MAX_TOKENS)
+            # Retried at twice the room if cut off, then its complete part kept: sections and questions it had
+            # finished. A plan with too few questions is still searchable (every section gets one from its own
+            # wording at approval), and the user sees and edits it before anything runs.
+            parsed = self._json_completion(model, messages, settings.REPORT_PLAN_MAX_TOKENS,
+                                           retry_tokens=2 * settings.REPORT_PLAN_MAX_TOKENS, salvage=True)
             return self._plan_from_json(parsed, topic)
 
         except Exception as e:
@@ -136,15 +142,15 @@ class LlamaCppReportAdapter(IReportLlmAdapter):
             lines = [
                 f"{corpus.indexed_source_count} indexed recording(s), {corpus.indexed_chunk_count} excerpt(s) total."
             ]
-            for source in corpus.sources:
+            for source in corpus.sources[:settings.REPORT_SCOPE_MAX_LISTED_SOURCES]:
                 duration = format_timestamp(source.last_end_sec - source.first_start_sec)
                 lines.append(f"- {source.name} ({source.chunk_count} excerpts, about {duration} long)")
-            return "\n".join(lines)
+            return "\n".join(lines + _more_sources(corpus))
 
         lines = [
             f"{corpus.indexed_source_count} indexed source(s), {corpus.indexed_chunk_count} excerpt(s) total."
         ]
-        for source in corpus.sources:
+        for source in corpus.sources[:settings.REPORT_SCOPE_MAX_LISTED_SOURCES]:
             if source.anchor_kind is AnchorKind.TIME:
                 extent = f"recording, about {format_timestamp(source.last_end_sec - source.first_start_sec)} long"
             elif source.page_count:
@@ -152,7 +158,7 @@ class LlamaCppReportAdapter(IReportLlmAdapter):
             else:
                 extent = "document"
             lines.append(f"- {source.name} ({source.chunk_count} excerpts, {extent})")
-        return "\n".join(lines)
+        return "\n".join(lines + _more_sources(corpus))
 
     @staticmethod
     def _sample_block(corpus: CorpusDigest) -> str:
@@ -240,23 +246,42 @@ class LlamaCppReportAdapter(IReportLlmAdapter):
             has_documents: bool = False,
     ) -> OutlineAssignment:
         try:
-            outline_block = "\n".join(
-                f"- [{s.key}] {s.title}: {s.brief or '(no brief)'}" for s in plan.sections
-            )
-            messages = [
-                {"role": "system", "content": get_language_pack().localize_prompt(outline_system_prompt(has_documents))},
-                {"role": "user", "content": OUTLINE_USER_TEMPLATE.format(
-                    topic=plan.topic, outline_block=outline_block, bank_index=evidence_digest,
-                    # "" in round 1 and in deep mode, which is what keeps the prompt identical to the
-                    # single-pass one rather than showing an empty heading.
-                    asked_block=asked_block,
-                )},
-            ]
-            parsed = self._json_completion(model, messages, settings.REPORT_PLAN_MAX_TOKENS)
+            messages = self._outline_messages(plan, evidence_digest, asked_block, has_documents)
+            # No retry and no salvage: a partial assignment would leave the sections it never reached looking
+            # unsupported. The API assigns by provenance instead, which costs no model call.
+            parsed = self._json_completion(model, messages, settings.REPORT_OUTLINE_MAX_TOKENS)
             return self._assignment_from_json(parsed, plan)
 
         except Exception as e:
             raise map_report_error(e, context=f"Optimising the outline of report {plan.report_id}") from e
+
+    @staticmethod
+    def _outline_messages(plan: ResearchPlan, evidence_digest: str, asked_block: str,
+                          has_documents: bool) -> List[Dict[str, str]]:
+        outline_block = "\n".join(
+            f"- [{s.key}] {s.title}: {s.brief or '(no brief)'}" for s in plan.sections
+        )
+        return [
+            {"role": "system", "content": get_language_pack().localize_prompt(outline_system_prompt(has_documents))},
+            {"role": "user", "content": OUTLINE_USER_TEMPLATE.format(
+                topic=plan.topic, outline_block=outline_block, bank_index=evidence_digest,
+                # "" in round 1 and in deep mode, which is what keeps the prompt identical to the
+                # single-pass one rather than showing an empty heading.
+                asked_block=asked_block,
+            )},
+        ]
+
+    def get_outline_index_budget(self, model: LoadedModel, plan: ResearchPlan, asked_block: str = "",
+                                 has_documents: bool = False) -> int:
+        """What the bank index may take of the window: what is left after the prompt around it and the reply."""
+        try:
+            llm: Any = model.model_instance
+            fixed = sum(self.count_tokens(model, message["content"])
+                        for message in self._outline_messages(plan, "", asked_block, has_documents))
+            available = llm.n_ctx() - fixed - settings.REPORT_OUTLINE_MAX_TOKENS - self.TEMPLATE_MARGIN_TOKENS
+            return max(available, 0)
+        except Exception as e:
+            raise map_report_error(e, context="Computing the outline index budget") from e
 
     @staticmethod
     def _assignment_from_json(parsed: dict, plan: ResearchPlan) -> OutlineAssignment:
@@ -362,7 +387,8 @@ class LlamaCppReportAdapter(IReportLlmAdapter):
                 )},
             ]
 
-            draft = self._complete(model, messages, settings.REPORT_SECTION_MAX_TOKENS)
+            what = f"section {section.key!r}"
+            draft = self._complete(model, messages, settings.REPORT_SECTION_MAX_TOKENS, what)
             if self._cites_something(draft) or self._is_no_evidence(draft):
                 return draft
 
@@ -374,7 +400,7 @@ class LlamaCppReportAdapter(IReportLlmAdapter):
                 {"role": "assistant", "content": draft},
                 {"role": "user", "content": get_language_pack().localize_prompt(SECTION_CITATION_RETRY_PROMPT)},
             ]
-            return self._complete(model, messages, settings.REPORT_SECTION_MAX_TOKENS)
+            return self._complete(model, messages, settings.REPORT_SECTION_MAX_TOKENS, what)
 
         except Exception as e:
             raise map_report_error(e, context=f"Writing section {section.key} of '{topic}'") from e
@@ -409,7 +435,7 @@ class LlamaCppReportAdapter(IReportLlmAdapter):
                     allowed_doc_numbers=", ".join(f"[Doc {n}]" for n in allowed_doc_numbers) or "(none)",
                 )},
             ]
-            return self._complete(model, messages, settings.REPORT_SECTION_MAX_TOKENS)
+            return self._complete(model, messages, settings.REPORT_SECTION_MAX_TOKENS, "the executive summary")
 
         except Exception as e:
             raise map_report_error(e, context=f"Writing the executive summary of '{topic}'") from e
@@ -418,32 +444,73 @@ class LlamaCppReportAdapter(IReportLlmAdapter):
     # COMPLETION HELPERS
     # ==========================================
 
-    def _complete(self, model: LoadedModel, messages: List[Dict[str, str]], max_tokens: int) -> str:
+    def _generate(self, model: LoadedModel, messages: List[Dict[str, str]], max_tokens: int,
+                  json_mode: bool = False) -> Tuple[str, bool]:
+        """One completion: (reply without its reasoning, whether it stopped at max_tokens rather than finishing)."""
         llm: Any = model.model_instance
+        options: Dict[str, Any] = {"temperature": 0.0, "response_format": {"type": "json_object"}} if json_mode \
+            else {"temperature": 0.2}
         response = chat_completion(
             llm,
             messages,
             enable_thinking=settings.QA_LLM_ENABLE_THINKING,
-            temperature=0.2,
             max_tokens=max_tokens,
+            **options,
         )
-        return strip_reasoning(response["choices"][0]["message"]["content"] or "")
+        choice = response["choices"][0]
+        text = strip_reasoning(choice["message"]["content"] or "")
+        return text, choice.get("finish_reason") == "length"
 
-    def _json_completion(self, model: LoadedModel, messages: List[Dict[str, str]], max_tokens: int) -> dict:
-        llm: Any = model.model_instance
-        response = chat_completion(
-            llm,
-            messages,
-            enable_thinking=settings.QA_LLM_ENABLE_THINKING,
-            response_format={"type": "json_object"},
-            temperature=0.0,
-            max_tokens=max_tokens,
+    def _complete(self, model: LoadedModel, messages: List[Dict[str, str]], max_tokens: int,
+                  what: str = "a reply") -> str:
+        """
+        Prose that never ships cut off. A reply that hit the cap is written again with twice the room; one that
+        hits that too is trimmed to its last complete sentence, so no half-written claim (which has usually not
+        reached its [Doc N] yet) reaches the report. Twice the cap always fits: the section budget reserves it.
+        """
+        text, cut_off = self._generate(model, messages, max_tokens)
+        if not cut_off:
+            return text
+        logger.warning(f"Report {what} was cut off at {max_tokens} tokens; writing it again with {2 * max_tokens}.")
+        text, cut_off = self._generate(model, messages, 2 * max_tokens)
+        if not cut_off:
+            return text
+        trimmed = trim_to_last_sentence(text)
+        logger.warning(
+            f"Report {what} was cut off at {2 * max_tokens} tokens too; kept its complete sentences "
+            f"({len(trimmed)} of {len(text)} characters)."
         )
-        raw = strip_reasoning(response["choices"][0]["message"]["content"] or "")
+        return trimmed
+
+    def _json_completion(self, model: LoadedModel, messages: List[Dict[str, str]], max_tokens: int,
+                         retry_tokens: Optional[int] = None, salvage: bool = False) -> dict:
+        """
+        A JSON object from the model. A reply cut off at the cap is asked again at `retry_tokens` when given; one
+        still cut off is reduced to its complete part when `salvage` allows; otherwise it fails, saying it was cut
+        off (the caller's fallback, if any, takes over).
+        """
+        raw, cut_off = self._generate(model, messages, max_tokens, json_mode=True)
         parsed = self._parse_json_object(raw)
-        if parsed is None:
-            raise JSONPlanParseError(f"Report model returned no usable JSON object. Raw reply: {raw[:400]!r}")
-        return parsed
+        if parsed is not None:
+            return parsed
+        if cut_off and retry_tokens:
+            logger.warning(f"JSON reply cut off at {max_tokens} tokens; asking again with {retry_tokens}.")
+            max_tokens = retry_tokens
+            raw, cut_off = self._generate(model, messages, max_tokens, json_mode=True)
+            parsed = self._parse_json_object(raw)
+            if parsed is not None:
+                return parsed
+        if cut_off and salvage:
+            parsed = salvage_truncated_json(raw)
+            if parsed is not None:
+                logger.warning(f"JSON reply cut off at {max_tokens} tokens; kept its complete part.")
+                return parsed
+        if cut_off:
+            raise JSONPlanParseError(
+                f"Report model's JSON reply was cut off at max_tokens={max_tokens} "
+                f"({len(raw)} characters). Tail: {raw[-200:]!r}"
+            )
+        raise JSONPlanParseError(f"Report model returned no usable JSON object. Raw reply: {raw[:400]!r}")
 
     @staticmethod
     def _parse_json_object(raw: str) -> Optional[dict]:
@@ -454,6 +521,11 @@ class LlamaCppReportAdapter(IReportLlmAdapter):
         except json.JSONDecodeError:
             return None
         return parsed if isinstance(parsed, dict) else None
+
+
+def _more_sources(corpus: CorpusDigest) -> List[str]:
+    hidden = len(corpus.sources) - settings.REPORT_SCOPE_MAX_LISTED_SOURCES
+    return [f"- … and {hidden} more source(s) not listed here."] if hidden > 0 else []
 
 
 def _has_documents(corpus: CorpusDigest) -> bool:

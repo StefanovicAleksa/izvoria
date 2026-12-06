@@ -12,10 +12,10 @@ ignore the event, show that we are stopping, and close again once the engine is 
 
 import logging
 import uuid
-from typing import Optional
+from typing import Dict, Optional
 
 from PySide6.QtCore import Qt, QTimer, Slot
-from PySide6.QtGui import QActionGroup, QCloseEvent
+from PySide6.QtGui import QActionGroup, QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -75,6 +75,9 @@ class MainWindow(QMainWindow):
         self._stub_mode = stub_mode
         self._shutdown_done = False
         self._closing = False
+        # The view that asked for each chat, search or outline in flight: its Cancel button, and where the
+        # result, failure or cancel goes back to even if the user has switched views since
+        self._live_owner: Dict[int, object] = {}
 
         tl.title(self, lambda: "Izvoria" + (f"  —  {tr('stub mode')}" if stub_mode else ""))
         self.resize(1440, 900)
@@ -341,6 +344,14 @@ class MainWindow(QMainWindow):
         self._report.cancelRequested.connect(self._on_report_cancel_requested)
         self._report.resumeRequested.connect(self._on_report_resume_requested)
 
+        # Cancel for a mistyped question, search or outline: the button, or Esc on the view that asked
+        self._chat.cancelRequested.connect(self._on_live_cancel_requested)
+        self._search.cancelRequested.connect(self._on_live_cancel_requested)
+        self._report.planCancelRequested.connect(self._on_live_cancel_requested)
+        self._bridge.cancelled.connect(self._on_cancelled)
+        escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        escape.activated.connect(self._on_escape)
+
         # History: views ask, the bridge answers from its reader thread.
         self._chat.conversationChosen.connect(self._bridge.load_conversation)
         self._chat.conversationDeleteRequested.connect(self._on_conversation_delete_requested)
@@ -507,12 +518,14 @@ class MainWindow(QMainWindow):
             self._views.setCurrentWidget(self._report)
 
     @Slot(int, object)
-    def _on_chat_finished(self, _request_id: int, message: ChatMessage) -> None:
+    def _on_chat_finished(self, request_id: int, message: ChatMessage) -> None:
+        self._end_live(request_id)
         self._chat.add_message(message)
         self._bridge.list_conversations()
 
     @Slot(int, object)
-    def _on_search_finished(self, _request_id: int, outcome: SearchOutcome) -> None:
+    def _on_search_finished(self, request_id: int, outcome: SearchOutcome) -> None:
+        self._end_live(request_id)
         self._search.show_results(outcome)
         self._bridge.list_searches()
 
@@ -565,7 +578,8 @@ class MainWindow(QMainWindow):
             self._ingest.apply_tick(tick)
 
     @Slot(int, str)
-    def _on_failed(self, _request_id: int, message: str) -> None:
+    def _on_failed(self, request_id: int, message: str) -> None:
+        self._end_live(request_id)
         current = self._views.currentWidget()
         if current is self._chat:
             self._chat.show_failure(message)
@@ -582,7 +596,8 @@ class MainWindow(QMainWindow):
         self._refresh_history()
 
     @Slot(int, object)
-    def _on_report_plan_finished(self, _request_id: int, plan) -> None:
+    def _on_report_plan_finished(self, request_id: int, plan) -> None:
+        self._end_live(request_id)
         self._report.show_plan(plan)
         self._bridge.list_reports()
 
@@ -597,7 +612,7 @@ class MainWindow(QMainWindow):
     def _on_chat_requested(
         self, prompt: str, session_id: uuid.UUID, mode: ChatMode, limit: int
     ) -> None:
-        self._bridge.send_chat(prompt, session_id, mode, limit)
+        self._begin_live(self._bridge.send_chat(prompt, session_id, mode, limit), self._chat)
 
     @Slot(object)
     def _on_conversation_delete_requested(self, session_id: uuid.UUID) -> None:
@@ -606,19 +621,62 @@ class MainWindow(QMainWindow):
 
     @Slot(str, object, int)
     def _on_search_requested(self, prompt: str, mode: SearchMode, limit: int) -> None:
-        self._bridge.run_search(prompt, mode, limit)
+        self._begin_live(self._bridge.run_search(prompt, mode, limit), self._search)
 
     @Slot(str, object)
     def _on_report_plan_requested(self, topic: str, mode) -> None:
         # Mirrors the ingest path: the view only switches state once the request is accepted, so a
         # refusal (appliance busy) leaves the outline the user was working with intact.
-        if self._bridge.plan_report(topic, mode) is not None:
+        request_id = self._bridge.plan_report(topic, mode)
+        if request_id is not None:
             self._report.start_planning(topic)
+            self._begin_live(request_id, self._report)
 
     @Slot(object, object)
     def _on_report_requested(self, plan, mode) -> None:
         if self._bridge.run_report(plan, mode) is not None:
             self._report.start_run(plan)
+
+    # ---------- cancelling a chat, search or outline ----------
+
+    def _begin_live(self, request_id: Optional[int], view) -> None:
+        """A refused request (None) never got a Cancel button: there is nothing running to stop."""
+        if request_id is None:
+            return
+        self._live_owner[request_id] = view
+        view.set_cancellable(True)
+
+    def _end_live(self, request_id: int) -> Optional[object]:
+        view = self._live_owner.pop(request_id, None)
+        if view is not None:
+            view.set_cancellable(False)
+        return view
+
+    @Slot()
+    def _on_live_cancel_requested(self) -> None:
+        """Straight to the bridge, on this thread, like a report's Stop: the worker is busy with the call."""
+        if not self._bridge.request_live_cancel():
+            # Already finished, or nothing the engine could stop: the result (or error) arrives as usual
+            for view in self._live_owner.values():
+                view.set_cancellable(False)
+
+    @Slot()
+    def _on_escape(self) -> None:
+        current = self._views.currentWidget()
+        if current in self._live_owner.values():
+            current.cancel()
+
+    @Slot(int)
+    def _on_cancelled(self, request_id: int) -> None:
+        view = self._end_live(request_id)
+        if view is self._chat:
+            self._chat.show_cancelled()
+        elif view is self._search:
+            self._search.show_cancelled()
+        elif view is self._report:
+            self._report.show_plan_cancelled()
+            # Scoping that finished just as it was cancelled left a report marked stopped
+            self._bridge.list_reports()
 
     @Slot(object)
     def _on_report_cancel_requested(self, report_id) -> None:
