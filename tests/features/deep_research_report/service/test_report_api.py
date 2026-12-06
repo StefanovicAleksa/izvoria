@@ -401,6 +401,67 @@ class TestSearchHistory:
         orchestrator.acquire_model.assert_not_called()
 
 
+class TestSectionEvidenceIsAboutTheSection:
+    """
+    Replays the 2026-12-06 report: the outline pass handed every section (nearly) the whole bank, packing took the
+    lowest doc numbers, and six sections all read the same first recording.
+    """
+
+    @staticmethod
+    def _bank(n_sections=3, per_section=10):
+        from app.features.deep_research_report.domain.entities import SubQuestion
+        sections = [OutlineSection(key=f"s{k}", title=f"Section {k}", order_index=k) for k in range(n_sections)]
+        questions = [SubQuestion(id=uuid.uuid4(), text=f"question {k}", section_key=f"s{k}", order_index=k)
+                     for k in range(n_sections)]
+        plan = ResearchPlan(report_id=uuid.uuid4(), topic="t", sections=sections, sub_questions=questions)
+        evidence, chunks, number = [], {}, 1
+        for k in range(n_sections):
+            for _ in range(per_section):
+                c = _chunk()
+                chunks[c.chunk_id] = c
+                evidence.append(_evidence(c, number).model_copy(update={"found_by": f"question {k}",
+                                                                        "rerank_score": 0.5}))
+                number += 1
+        return plan, evidence, chunks
+
+    def test_a_section_handed_most_of_the_bank_gets_its_own_questions_hits_instead(self, api, adapter):
+        plan, evidence, _ = self._bank()
+        everything = [e.doc_number for e in evidence]
+        adapter.optimize_outline.return_value = OutlineAssignment(sections=[
+            s.model_copy(update={"evidence_doc_numbers": everything}) for s in plan.sections])
+
+        result = api.optimize_outline(plan, evidence)
+
+        assert [s.evidence_doc_numbers for s in result.sections] == [
+            list(range(1, 11)), list(range(11, 21)), list(range(21, 31))]
+
+    def test_a_selective_assignment_is_kept_as_the_model_made_it(self, api, adapter):
+        plan, evidence, _ = self._bank()
+        adapter.optimize_outline.return_value = OutlineAssignment(sections=[
+            plan.sections[0].model_copy(update={"evidence_doc_numbers": [3, 14, 25]}),
+            plan.sections[1].model_copy(update={"evidence_doc_numbers": list(range(11, 21))}),
+            plan.sections[2],
+        ])
+
+        result = api.optimize_outline(plan, evidence)
+
+        assert [s.evidence_doc_numbers for s in result.sections] == [[3, 14, 25], list(range(11, 21)), []]
+
+    def test_a_section_over_budget_keeps_what_its_own_questions_found(self, api, adapter):
+        plan, evidence, chunks = self._bank()
+        adapter.write_section.return_value = "Claim [Doc 21]."
+        section = plan.sections[2].model_copy(update={"evidence_doc_numbers": [e.doc_number for e in evidence]})
+        # Room for about five excerpts out of thirty
+        one = len(_chunk().raw_text) // 4 + 30
+        adapter.get_section_token_budget.return_value = 5 * one
+
+        api.write_section(uuid.uuid4(), "t", section, evidence, chunks, own_queries=["question 2"])
+
+        allowed = adapter.write_section.call_args.kwargs["allowed_doc_numbers"]
+        assert allowed and all(21 <= n <= 30 for n in allowed)
+        assert allowed == sorted(allowed)   # still shown in reading order
+
+
 class TestWriteSection:
     def _setup(self, adapter, body):
         adapter.write_section.return_value = body

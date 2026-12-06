@@ -220,6 +220,21 @@ class TestSectionOutcomes:
         assert "2. Storage" in context
 
 
+    def test_each_section_is_written_knowing_its_own_questions(self, phase, report_api):
+        """So that when its evidence overflows the budget, what its own questions found is what it keeps."""
+        from app.features.deep_research_report.domain.entities import SubQuestion
+        plan = _plan().model_copy(update={"sub_questions": [
+            SubQuestion(id=uuid.uuid4(), text="how was it handled", section_key="s1", order_index=0),
+            SubQuestion(id=uuid.uuid4(), text="where was it stored", section_key="s2", order_index=1),
+            SubQuestion(id=uuid.uuid4(), text="who signed for it", section_key="s1", order_index=2),
+        ]})
+
+        phase.execute_report(REPORT_ID, plan, _evidence(), {})
+
+        asked = {c.kwargs["section"].key: c.kwargs["own_queries"] for c in report_api.write_section.call_args_list}
+        assert asked == {"s1": ["how was it handled", "who signed for it"], "s2": ["where was it stored"]}
+
+
 class TestResume:
     def test_pending_keys_limit_the_run_to_unwritten_sections(self, phase, report_api):
         phase.execute_report(REPORT_ID, _plan(), _evidence(), {}, pending_keys=["s2"])

@@ -5,7 +5,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from app.core.anchors.domain.enums import AnchorKind
 from app.core.config import settings
@@ -26,6 +26,7 @@ from app.features.deep_research_report.exceptions.pipeline import JSONPlanParseE
 from app.features.deep_research_report.utils.error_mapper import map_report_error
 from app.features.deep_research_report.utils.evidence_bank import (
     assign_by_provenance, build_section_digest, chunks_for_section, fit_bank_index, pack_section_evidence,
+    rank_for_section, repair_degenerate_assignment,
 )
 from app.features.deep_research_report.utils.titles import clean_title
 from app.features.deep_research_report.utils.query_log import (
@@ -224,6 +225,12 @@ class ReportAuthoringAPI:
                 })
                 for section in assignment.sections
             ]
+            cleaned, repaired = repair_degenerate_assignment(cleaned, plan, evidence)
+            if repaired:
+                logger.warning(
+                    f"Outline optimisation for report {plan.report_id} handed section(s) {repaired} most of the "
+                    f"{len(evidence)}-excerpt bank; each was given the excerpts its own questions found instead."
+                )
 
             self._repository.save_section_assignments(plan.report_id, cleaned)
             covered = sum(1 for s in cleaned if s.evidence_doc_numbers)
@@ -295,9 +302,14 @@ class ReportAuthoringAPI:
             chunk_lookup: Dict[uuid.UUID, RetrievedChunk],
             outline_context: str = "",
             release_after: bool = False,
+            own_queries: Optional[Iterable[str]] = None,
     ) -> ReportSection:
         """
         Writes one section from its own evidence only, validates its citations, and persists it.
+
+        When its evidence is more than the budget holds, what its own questions (`own_queries`) found is kept
+        first, best-scored first (rank_for_section), then shown in reading order. Taking the lowest doc numbers
+        instead once made every section read the same first recording.
 
         Two guarantees enforced here rather than asked for in the prompt:
 
@@ -311,7 +323,10 @@ class ReportAuthoringAPI:
         never uncited prose presented as a finding.
         """
         entries_by_number = {e.doc_number: e for e in evidence}
-        pairs = chunks_for_section(section.evidence_doc_numbers, entries_by_number, chunk_lookup)
+        pairs = rank_for_section(
+            chunks_for_section(section.evidence_doc_numbers, entries_by_number, chunk_lookup),
+            entries_by_number, own_queries or [],
+        )
 
         if not pairs:
             logger.info(f"Section {section.key!r} of report {report_id} has no resolvable evidence; skipping.")
@@ -323,9 +338,9 @@ class ReportAuthoringAPI:
                 has_documents = has_document_chunks([chunk for _, chunk in pairs])
                 budget = self._adapter.get_section_token_budget(loaded_model, section, topic,
                                                                 has_documents=has_documents)
-                packed = pack_section_evidence(
+                packed = sorted(pack_section_evidence(
                     pairs, budget, lambda text: self._adapter.count_tokens(loaded_model, text)
-                )
+                ), key=lambda pair: pair[0])
                 if not packed:
                     logger.warning(
                         f"No evidence for section {section.key!r} fits a {budget}-token budget; skipping."

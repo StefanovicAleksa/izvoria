@@ -269,6 +269,7 @@ class ReportAuthoringPhase:
                         chunk_lookup=chunk_lookup,
                         outline_context=outline_context,
                         release_after=not hold,
+                        own_queries=[q.text for q in plan.sub_questions if q.section_key == section.key],
                     )
                     written.append(report_section)
                     results.append((
