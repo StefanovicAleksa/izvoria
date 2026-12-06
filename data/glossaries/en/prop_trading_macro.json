@@ -71,6 +71,59 @@
                 "Kazuo Ueda", "Haruhiko Kuroda", "Masaaki Shirakawa", "Yield Curve Control",
                 "QQE", "Negative Interest Rate Policy"
             ]
+        },
+        "AXIA_TRADING_DECODED_COURSE": {
+            "anchor_words": ["Axia Futures", "Trading Decoded", "sim", "Discord", "PREP", "live trading day", "drill", "prop trader"],
+            "terms": [
+                "Axia", "Sim Trading Platform", "Trading Decoded Library", "Debrief",
+                "Cut and Reverse", "Maximise Loss", "Deliberate Practice", "Trading Drill",
+                "London Prop", "Local Trader", "Short-term Trader", "Andy Braveheart",
+                "Metastock", "Footprint", "Market PREP", "Trade Ideas", "Mindset Score"
+            ]
+        },
+        "TECHNICAL_ANALYSIS_CHARTING": {
+            "anchor_words": ["candlestick", "chart pattern", "moving average", "Bollinger Bands", "Fibonacci", "VWAP", "time frame", "breakout"],
+            "terms": [
+                "Candlesticks", "Chart Patterns", "Moving Averages", "Simple Moving Average",
+                "Exponential Moving Average", "Fibonacci Retracement", "Fibonacci Extension",
+                "Standard Deviation", "Head and Shoulders", "Double Top", "Double Bottom",
+                "Bull Flag", "Bear Flag", "Pennant", "Wedge", "Trend Line", "Support", "Resistance",
+                "Higher Highs", "Lower Lows", "Doji", "Engulfing", "Hammer", "Shooting Star",
+                "Fractal", "Indicator", "Breakout Trader", "Pullback", "Retest"
+            ]
+        },
+        "MARKET_VOLUME_PROFILE": {
+            "anchor_words": ["market profile", "initial balance", "value area", "POC", "open type", "day type", "single prints", "poor high"],
+            "terms": [
+                "Point of Control", "Volume Profile", "Range Extension", "Open Drive",
+                "Open Test Drive", "Open Rejection Reverse", "Open Auction", "Trend Day",
+                "Normal Day", "Normal Variation Day", "Double Distribution", "Neutral Day",
+                "Non-Trend Day", "Balance", "Imbalance", "Poor Highs", "Poor Lows", "Excess",
+                "Naked POC", "Previous Day Value", "Close in Value", "Rotation",
+                "Value Area High", "Value Area Low", "TPO"
+            ]
+        },
+        "FUTURES_PRODUCTS_MARKET_PARTICIPANTS": {
+            "anchor_words": ["futures contract", "hedge", "E-mini S&P", "Nasdaq", "Bund", "commodity futures", "crude oil", "currency futures"],
+            "terms": [
+                "Futures Contracts", "Hedging", "Treasury Futures", "Capital Markets",
+                "Portfolio Risk", "Proprietary Position", "Inventory", "Liquidity", "Cash Flow",
+                "Bobl", "Schatz", "Buxl", "T-Note", "T-Bond", "T-Bill", "DAX", "Mini DAX",
+                "Euro Stoxx", "Russell", "Dow", "Copper", "Natural Gas", "Gold", "WTI", "Cocoa",
+                "Eurex", "CME", "CBOT", "NYMEX", "COMEX", "ES", "NQ", "YM", "RTY", "CL", "GC",
+                "ZN", "ZB", "FDAX", "FGBL", "FESX", "Tick Size", "Tick Value", "Lot", "Clip",
+                "Cash Session", "Overnight Session", "Pre-Cash", "JP Morgan"
+            ]
+        },
+        "NEWS_NARRATIVE_RISK_MANAGEMENT": {
+            "anchor_words": ["narrative", "scheduled data", "risk management", "asymmetric", "volatility", "stop loss", "position size", "P&L"],
+            "terms": [
+                "Data Trading", "Scheduled News", "Market Narrative", "Sub-narrative",
+                "Inflation Narrative", "Consensus", "Expectations", "Deviation", "Headline",
+                "Risk Reward", "Asymmetric Risk", "Scaling In", "Scaling Out", "Add to Winners",
+                "Averaging Down", "Offside", "Onside", "Stopped Out", "Profit and Loss",
+                "Daily Loss Limit", "Fade", "Consistency", "Preparation", "Debriefing"
+            ]
         }
     }
 }
