@@ -455,3 +455,60 @@ class TestRenameAndFormulas:
             display_markdown="x ![formula](izvoria-math://0)", formulas=(MathFormula(0, "a", svg),)))
         assert "izvoria-math://0" in widget.toHtml()
         widget.deleteLater()
+
+
+class TestOutlineEditorLimits:
+    """The engine refuses a plan past REPORT_MAX_SUB_QUESTIONS; the editor says so before Start, with the count."""
+
+    @staticmethod
+    def _editor(qt_app, questions_per_section, max_questions=12, max_sections=8):
+        import uuid
+        from izvoria_desktop.domain.entities import ReportOutlineDraft, ReportPlanDraft
+        from izvoria_desktop.ui.widgets.outline_editor import OutlineEditor
+        editor = OutlineEditor()
+        editor.show_plan(ReportPlanDraft(
+            report_id=uuid.uuid4(), topic="t", max_questions=max_questions, max_sections=max_sections,
+            sections=tuple(ReportOutlineDraft(key=f"s{i}", title=f"S{i}", brief="b",
+                                              questions=tuple(f"q{i}-{j}" for j in range(n)))
+                           for i, n in enumerate(questions_per_section)),
+        ))
+        return editor
+
+    def test_a_plan_within_the_limit_starts(self, qt_app):
+        editor = self._editor(qt_app, [6, 6])
+        accepted = []
+        editor.accepted.connect(accepted.append)
+
+        editor._on_start()
+
+        assert len(accepted) == 1
+        assert accepted[0].max_questions == 12
+        assert editor._question_count.text() == "12 of at most 12 searches"
+
+    def test_a_plan_over_the_question_limit_is_held_back_with_the_count(self, qt_app):
+        editor = self._editor(qt_app, [10, 11])
+        accepted = []
+        editor.accepted.connect(accepted.append)
+
+        editor._on_start()
+
+        assert accepted == []
+        assert "21 searches" in editor._warning.text() and "12" in editor._warning.text()
+
+    def test_the_warning_clears_once_the_plan_is_trimmed(self, qt_app):
+        editor = self._editor(qt_app, [7, 7])
+        assert not editor._warning.isHidden()
+
+        editor._cards[1]._questions.setPlainText("one\ntwo")
+
+        assert editor._warning.isHidden()
+        assert editor._question_count.text() == "9 of at most 12 searches"
+
+    def test_a_plan_over_the_section_limit_is_held_back(self, qt_app):
+        editor = self._editor(qt_app, [1, 1, 1], max_sections=2)
+        accepted = []
+        editor.accepted.connect(accepted.append)
+
+        editor._on_start()
+
+        assert accepted == [] and "3 sections" in editor._warning.text()

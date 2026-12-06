@@ -787,6 +787,43 @@ class TestExhaustiveRounds:
         # The fixture returns one distinct chunk per query per round.
         assert [a.chunks_added for a in first_round] == [1, 1]
 
+    def test_each_search_is_recorded_with_its_section_and_unscored_when_nothing_reranked_it(
+            self, make_pipeline, phases, monkeypatch
+    ):
+        """The fixture's chunks carry no reranker score, so no question may be called weak on their account."""
+        monkeypatch.setattr(settings, "REPORT_SCRUB_ENABLED", False)
+        _, _, _, _, authoring = phases
+        self._gap_round(authoring)
+        plan = _plan()
+
+        make_pipeline(max_gather_rounds=3).execute_iterative_report(REPORT_ID, plan)
+
+        first_round = [a for a in authoring.execute_report.call_args_list[1].kwargs["asked"]
+                       if a.round_index == 1]
+        assert [a.section_key for a in first_round] == [q.section_key for q in plan.sub_questions]
+        assert all(a.best_score is None for a in first_round)
+
+    def test_a_search_is_scored_by_its_best_reranked_excerpt_and_zero_when_it_kept_none(
+            self, make_pipeline, phases, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "REPORT_SCRUB_ENABLED", False)
+        _, _, _, _, authoring = phases
+        self._gap_round(authoring)
+        plan = _plan()
+        first, second = [q.text for q in plan.sub_questions][:2]
+        pipeline = make_pipeline(max_gather_rounds=3)
+        scored = [_chunk().model_copy(update={"rerank_score": s}) for s in (0.3, 0.8)]
+        monkeypatch.setattr(pipeline, "_rerank", lambda report_id, queries, results: [
+            (text, scored if text == first else []) for text, _ in queries])
+
+        pipeline.execute_iterative_report(REPORT_ID, plan)
+
+        # Round 1's outline pass: round 2 re-finds the same excerpts, so the run writes without another pass
+        attempts = {a.text: a for a in authoring.execute_report.call_args_list[0].kwargs["asked"]
+                    if a.round_index == 1}
+        assert attempts[first].best_score == 0.8
+        assert attempts[second].best_score == 0.0 and attempts[second].is_weak(0.5)
+
     def test_a_round_with_nothing_new_to_ask_is_not_spent(
             self, make_pipeline, phases, monkeypatch
     ):

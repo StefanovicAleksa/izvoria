@@ -441,7 +441,10 @@ class IzvoriaEngineGateway(IEngineGateway):
 
     @staticmethod
     def _plan_draft(report_id: uuid.UUID, plan: Any, **counts: int) -> ReportPlanDraft:
+        from app.core.config import settings
         return ReportPlanDraft(
+            max_questions=settings.REPORT_MAX_SUB_QUESTIONS,
+            max_sections=settings.REPORT_MAX_SECTIONS,
             report_id=report_id,
             topic=plan.topic,
             title=plan.title,

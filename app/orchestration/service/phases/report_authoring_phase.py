@@ -227,10 +227,14 @@ class ReportAuthoringPhase:
             # Gated on the outline job having SUCCEEDED. A failed one falls back to `plan.sections`, whose
             # evidence_doc_numbers default to [] -- so a single bad JSON parse would look like "every
             # section is a gap" and burn the entire round budget re-gathering evidence that was fine.
-            if stop_on_gaps and outline_succeeded and assignment is not None and assignment.uncovered:
+            # A gap is an unsupported section, or a question its search left unanswered (a follow-up for a covered
+            # section, which optimize_outline allows only for those)
+            if stop_on_gaps and outline_succeeded and assignment is not None \
+                    and (assignment.uncovered or assignment.follow_ups):
                 logger.info(
-                    f"Report {report_id}: {len(assignment.uncovered)} section(s) unsupported; stopping "
-                    f"before writing so the caller can gather again."
+                    f"Report {report_id}: {len(assignment.uncovered)} section(s) unsupported, "
+                    f"{len(assignment.follow_ups)} follow-up search(es); stopping before writing so the caller "
+                    f"can gather again."
                 )
                 return PhaseBatchResult(
                     # COMPLETED, not FAILED: the pipeline raises WorkflowStateError on FAILED, which would
@@ -311,7 +315,7 @@ class ReportAuthoringPhase:
             # Previously its own phase method, which reloaded the 5.7 GB model for one short call. Skipped
             # on cancellation so the cancel path reaches _finish_cancelled without waiting on it.
             if not cancelled:
-                summary = self._summarize(report_id, plan.topic, hold)
+                summary = self._summarize(report_id, plan.topic, hold, evidence, chunk_lookup)
                 if summary:
                     # Kept OUT of success_count/failed_count on purpose: a cosmetic summary failure must
                     # never flip the phase to FAILED and lose a complete report.
@@ -342,7 +346,7 @@ class ReportAuthoringPhase:
             errors=errors + (["Cancelled by the user."] if cancelled else []),
         )
 
-    def _summarize(self, report_id: uuid.UUID, topic: str, hold: bool) -> str:
+    def _summarize(self, report_id: uuid.UUID, topic: str, hold: bool, evidence=None, chunk_lookup=None) -> str:
         """
         The executive summary, written on the residency that just wrote the sections.
 
@@ -366,6 +370,8 @@ class ReportAuthoringPhase:
                 topic=topic,
                 sections=written,
                 release_after=not hold,
+                evidence=evidence,
+                chunk_lookup=chunk_lookup,
             )
         except Exception as e:
             # A report without a summary is still a report; losing the sections over it would not be.

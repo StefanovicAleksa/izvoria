@@ -78,6 +78,12 @@ _BY_NAME: Dict[str, Tuple[Type[DesktopError], str]] = {
         EngineCallFailedError,
         N_("The source file for that citation is no longer available."),
     ),
+    # The engine re-checks an approved plan; the editor catches these first, so this is the backstop
+    "OutlineValidationError": (
+        InvalidRequestError,
+        N_("This plan can't run as edited: it has too many sections or questions, or a section without a "
+           "heading. Shorten it and start again."),
+    ),
     "DatabaseError": (
         EngineCallFailedError,
         N_("The appliance could not reach its storage. Contact your administrator if this continues."),

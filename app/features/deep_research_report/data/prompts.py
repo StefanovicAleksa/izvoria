@@ -86,6 +86,9 @@ of them will be rejected if you write it again, in any rephrasing that means the
 marked NOTHING NEW is the strongest signal you have: those words are absent from this archive, so a \
 follow-up built from synonyms of them will fail too. Change the vocabulary to words you can see in the \
 evidence index, or omit the section.
+8. An entry marked WEAK found excerpts, but none that answers it: the question is still open even if its \
+section (the key in brackets) has other evidence. Add a follow-up for it too, re-worded with vocabulary from the \
+evidence index, unless the archive plainly does not cover it.
 
 Respond with ONLY a JSON object:
 {
@@ -190,6 +193,43 @@ DOCUMENT NUMBERS THE REPORT CITES
 {allowed_doc_numbers}
 
 Write the executive summary."""
+
+
+# ==========================================
+# 5. CITATION AUDIT -- every written sentence checked against the excerpts it may cite
+# ==========================================
+# Its reply is JSON verdicts, never shown, so it is not localised: the sentences may be in any language.
+
+AUDIT_SYSTEM_PROMPT = """You check a research report's sentences against the source excerpts, one sentence at a time.
+
+You are given numbered excerpts ([Doc N]) and numbered sentences (S1, S2, ...). For EVERY sentence decide:
+
+- "claim": true if it states something about the subject (a fact, a definition, a cause, an instruction, what \
+someone said). false only if it states nothing that could be checked: an introduction ("This section explains..."), \
+a transition, or a statement that the excerpts do not cover something.
+- "support": for a claim, the excerpts that actually state it, at most three, most direct first. For each, copy \
+the exact words from that excerpt that state the claim: "quote", copied character for character: five to fifteen \
+words, the shortest run that states it. Your quotes are checked against the excerpts' text, so a quote that is not really in that excerpt makes \
+the citation fail. Judge only by the excerpts' text, never by what you know. Ignore the [Doc N] tags the sentence \
+already carries: they may be wrong, and an excerpt that states the claim counts even if the sentence did not cite \
+it. Give an empty list when no excerpt states it, when an excerpt says something different or the opposite, or \
+when the sentence attributes to one thing what an excerpt says about another.
+
+Be strict. A sentence that is mostly right but adds a detail no excerpt gives is not supported. A broad summary \
+sentence ("the report identifies many levels") is not a claim you can support by listing every excerpt: if no \
+single excerpt states it, give an empty list.
+
+Reply with JSON only, one entry per sentence, in order:
+{"verdicts": [{"id": 1, "claim": true, "support": [{"doc": 3, "quote": "exact words copied from Doc 3"}]}, \
+{"id": 2, "claim": false, "support": []}]}"""
+
+AUDIT_USER_TEMPLATE = """EXCERPTS
+{evidence_block}
+
+SENTENCES
+{sentences}
+
+Return a verdict for each of the {count} sentences."""
 
 
 # ==========================================

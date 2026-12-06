@@ -24,6 +24,8 @@ def adapter():
     adapter.count_tokens.side_effect = lambda _model, text: max(1, len(text) // 4)
     adapter.get_section_token_budget.return_value = 8000
     adapter.get_outline_index_budget.return_value = 100_000
+    # No verdicts: every sentence is kept as written (TestCitationAudit sets real ones)
+    adapter.audit_citations.return_value = {}
     return adapter
 
 
@@ -349,6 +351,46 @@ class TestSearchHistory:
 
         assert second.follow_ups == []
 
+    def test_a_question_its_search_left_unanswered_reopens_a_covered_section(self, api, adapter):
+        """Fix 2: "Single prints" had other evidence, but its own question matched nothing that answers it."""
+        plan = ResearchPlan(report_id=uuid.uuid4(), topic="t",
+                            sections=[OutlineSection(key="s1", title="Structure", order_index=0)])
+        adapter.optimize_outline.return_value = OutlineAssignment(
+            sections=[OutlineSection(key="s1", title="Structure", order_index=0, evidence_doc_numbers=[1])],
+            follow_ups=[FollowUpQuery(section_key="s1", text="single print rejection tail")],
+        )
+        asked = [QueryAttempt(text="what are single prints", round_index=1, section_key="s1", best_score=0.12)]
+
+        assignment = api.optimize_outline(plan, [_evidence(_chunk(), doc_number=1)], asked=asked)
+
+        assert [f.text for f in assignment.follow_ups] == ["single print rejection tail"]
+        assert "WEAK" in adapter.optimize_outline.call_args.args[3]
+
+    def test_a_covered_section_with_well_answered_questions_is_not_reopened(self, api, adapter):
+        """A follow-up the model adds for a section whose searches answered it would buy a round for nothing."""
+        plan = ResearchPlan(report_id=uuid.uuid4(), topic="t",
+                            sections=[OutlineSection(key="s1", title="Structure", order_index=0)])
+        adapter.optimize_outline.return_value = OutlineAssignment(
+            sections=[OutlineSection(key="s1", title="Structure", order_index=0, evidence_doc_numbers=[1])],
+            follow_ups=[FollowUpQuery(section_key="s1", text="more about structure")],
+        )
+        asked = [QueryAttempt(text="what are single prints", round_index=1, section_key="s1", best_score=0.93)]
+
+        assert api.optimize_outline(plan, [_evidence(_chunk(), doc_number=1)], asked=asked).follow_ups == []
+
+    def test_only_the_latest_rounds_weak_questions_count(self, api, adapter):
+        """A question weak in round 1 and re-worded in round 2 is not reopened again on round 1's evidence."""
+        plan = ResearchPlan(report_id=uuid.uuid4(), topic="t",
+                            sections=[OutlineSection(key="s1", title="Structure", order_index=0)])
+        adapter.optimize_outline.return_value = OutlineAssignment(
+            sections=[OutlineSection(key="s1", title="Structure", order_index=0, evidence_doc_numbers=[1])],
+            follow_ups=[FollowUpQuery(section_key="s1", text="a third wording")],
+        )
+        asked = [QueryAttempt(text="first", round_index=1, section_key="s1", best_score=0.1),
+                 QueryAttempt(text="second", round_index=2, section_key="s1", best_score=0.8)]
+
+        assert api.optimize_outline(plan, [_evidence(_chunk(), doc_number=1)], asked=asked).follow_ups == []
+
     def test_a_still_unasked_section_keeps_its_follow_up(self, api, adapter):
         """Exhausting one section must not silence the others."""
         plan = ResearchPlan(report_id=uuid.uuid4(), topic="t", sections=[
@@ -460,6 +502,86 @@ class TestSectionEvidenceIsAboutTheSection:
         allowed = adapter.write_section.call_args.kwargs["allowed_doc_numbers"]
         assert allowed and all(21 <= n <= 30 for n in allowed)
         assert allowed == sorted(allowed)   # still shown in reading order
+
+
+class TestCitationAudit:
+    """Every written sentence is checked against the excerpts: allowed is not the same as true."""
+
+    @staticmethod
+    def _two_excerpts():
+        line = _chunk(raw_text="[SPEAKER_00 @ 00:29:10]: This is what I call a line in the sand, drawn at a ledge.")
+        vwap = _chunk(raw_text="[SPEAKER_00 @ 00:01:00]: VWAP is a volume weighted average price indicator.")
+        evidence = [_evidence(line, 1), _evidence(vwap, 2)]
+        return evidence, {line.chunk_id: line, vwap.chunk_id: vwap}
+
+    def test_a_section_cited_to_the_wrong_excerpt_ships_cited_to_the_right_one(self, api, adapter):
+        from app.features.deep_research_report.domain.entities import CitationVerdict
+        evidence, chunks = self._two_excerpts()
+        adapter.write_section.return_value = "The line in the sand is drawn at a ledge [Doc 2]. Stops go wide [Doc 1]."
+        adapter.audit_citations.return_value = {
+            1: CitationVerdict(claim=True, supported_by=(1,), quotes=("what I call a line in the sand",)),
+            2: CitationVerdict(claim=True, supported_by=(), quotes=()),
+        }
+        section = OutlineSection(key="s1", title="T", order_index=0, evidence_doc_numbers=[1, 2])
+
+        written = api.write_section(uuid.uuid4(), "t", section, evidence, chunks)
+
+        # Re-cited to the excerpt that states it; the claim nothing states is gone
+        assert written.markdown_body == "The line in the sand is drawn at a ledge [Doc 1]."
+        assert written.cited_doc_numbers == [1]
+        call = adapter.audit_citations.call_args
+        assert call.args[1] == "S1: The line in the sand is drawn at a ledge [Doc 2].\nS2: Stops go wide [Doc 1]."
+        assert "line in the sand" in call.args[3] and "volume weighted" in call.args[3]   # what the writer saw
+
+    def test_a_quote_not_in_the_document_it_names_does_not_save_the_citation(self, api, adapter):
+        from app.features.deep_research_report.domain.entities import CitationVerdict
+        evidence, chunks = self._two_excerpts()
+        adapter.write_section.return_value = "The line in the sand is drawn at a ledge [Doc 2]."
+        adapter.audit_citations.return_value = {
+            1: CitationVerdict(claim=True, supported_by=(2,), quotes=("what I call a line in the sand",)),
+        }
+        section = OutlineSection(key="s1", title="T", order_index=0, evidence_doc_numbers=[1, 2])
+
+        written = api.write_section(uuid.uuid4(), "t", section, evidence, chunks)
+
+        assert written.status.value == "skipped_no_evidence"   # its only claim was not in the document it named
+
+    def test_an_unusable_audit_reply_leaves_the_section_as_written(self, api, adapter):
+        from app.features.deep_research_report.exceptions.pipeline import JSONPlanParseError
+        evidence, chunks = self._two_excerpts()
+        adapter.write_section.return_value = "Claim [Doc 1]."
+        adapter.audit_citations.side_effect = JSONPlanParseError("cut off")
+        section = OutlineSection(key="s1", title="T", order_index=0, evidence_doc_numbers=[1])
+
+        assert api.write_section(uuid.uuid4(), "t", section, evidence, chunks).markdown_body == "Claim [Doc 1]."
+
+    def test_the_audit_can_be_switched_off(self, api, adapter, monkeypatch):
+        monkeypatch.setattr(settings, "REPORT_CITATION_AUDIT", False)
+        evidence, chunks = self._two_excerpts()
+        adapter.write_section.return_value = "Claim [Doc 1]."
+        section = OutlineSection(key="s1", title="T", order_index=0, evidence_doc_numbers=[1])
+
+        api.write_section(uuid.uuid4(), "t", section, evidence, chunks)
+
+        adapter.audit_citations.assert_not_called()
+
+    def test_the_summary_is_audited_against_the_excerpts_not_just_the_numbers(self, api, adapter):
+        """The 2026-12-06 summary credited the line in the sand to the VWAP unit three times."""
+        from app.features.deep_research_report.domain.entities import CitationVerdict
+        from app.features.deep_research_report.domain.enums import SectionStatus
+        from app.features.deep_research_report.domain.entities import ReportSection
+        evidence, chunks = self._two_excerpts()
+        sections = [ReportSection(key="s1", title="T", order_index=0, status=SectionStatus.WRITTEN,
+                                  markdown_body="x [Doc 1] [Doc 2]", cited_doc_numbers=[1, 2])]
+        adapter.write_summary.return_value = "The line in the sand is drawn at a ledge [Doc 2]."
+        adapter.audit_citations.return_value = {
+            1: CitationVerdict(claim=True, supported_by=(1,), quotes=("what I call a line in the sand",))}
+
+        summary = api.write_summary("t", sections, evidence=evidence, chunk_lookup=chunks)
+
+        assert summary == "The line in the sand is drawn at a ledge [Doc 1]."
+        # The document the summary cites is packed first, so it is never the one left out of the audit's excerpts
+        assert adapter.audit_citations.call_args.args[3].index("[Doc 1]") >= 0
 
 
 class TestWriteSection:

@@ -558,3 +558,33 @@ class TestOutlineIndexBudget:
 
         fixed = 2 * 10   # system + user message, 10 tokens each with the fixture's tokenizer
         assert budget == 131072 - fixed - settings.REPORT_OUTLINE_MAX_TOKENS - adapter.TEMPLATE_MARGIN_TOKENS
+
+
+class TestAuditCitations:
+    @patch(_CHAT)
+    def test_verdicts_are_read_with_their_quotes_and_junk_is_ignored(self, mock_chat, adapter, model):
+        mock_chat.return_value = _done(json.dumps({"verdicts": [
+            {"id": 1, "claim": True, "support": [{"doc": 100, "quote": "a line in the sand"},
+                                                  {"doc": "Doc 101", "quote": "carried forward"}]},
+            {"id": 2, "claim": False, "support": []},
+            {"id": 9, "claim": True, "support": []},          # no such sentence
+            {"id": 1, "claim": False},                        # a second verdict for S1
+            "junk",
+        ]}))
+
+        verdicts = adapter.audit_citations(model, "S1: a\nS2: b", 2, "[Doc 100] ...")
+
+        assert verdicts[1].claim and verdicts[1].supported_by == (100, 101)
+        assert verdicts[1].quotes == ("a line in the sand", "carried forward")
+        assert verdicts[2].claim is False
+        assert set(verdicts) == {1, 2}
+
+    @patch(_CHAT)
+    def test_the_reply_is_sized_to_the_sentences_it_must_judge(self, mock_chat, adapter, model):
+        from app.features.deep_research_report.data.report_llm_adapter import AUDIT_TOKENS_PER_SENTENCE
+        mock_chat.return_value = _done('{"verdicts": []}')
+
+        adapter.audit_citations(model, "S1: a", 10, "")
+
+        assert mock_chat.call_args.kwargs["max_tokens"] == AUDIT_TOKENS_PER_SENTENCE * 10 + 200
+        assert mock_chat.call_args.kwargs["temperature"] == 0.0

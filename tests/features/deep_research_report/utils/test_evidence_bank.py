@@ -488,6 +488,19 @@ class TestEveryReportPromptFitsTheWindow:
 
         assert self._tokens(prompt) + 2 * settings.REPORT_PLAN_MAX_TOKENS < settings.REPORT_AUTHORING_N_CTX
 
+    @pytest.mark.parametrize("evidence_setting", ["REPORT_SECTION_EVIDENCE_TOKENS",
+                                                  "REPORT_SUMMARY_AUDIT_EVIDENCE_TOKENS"])
+    def test_the_citation_audit_fits_with_its_retry(self, evidence_setting):
+        """A section's (or the summary's) audit: its excerpts, every sentence of the longest text, the retried reply."""
+        from app.core.config import settings
+        from app.features.deep_research_report.data.prompts import AUDIT_SYSTEM_PROMPT, AUDIT_USER_TEMPLATE
+        longest_text = 2 * settings.REPORT_SECTION_MAX_TOKENS * self.CHARS_PER_TOKEN
+        sentences = "\n".join(f"S{n}: " + "w" * 120 for n in range(longest_text // 120))
+        prompt = AUDIT_SYSTEM_PROMPT + AUDIT_USER_TEMPLATE.format(evidence_block="", sentences=sentences, count=999)
+
+        total = (self._tokens(prompt) + getattr(settings, evidence_setting) + 2 * settings.REPORT_AUDIT_MAX_TOKENS)
+        assert total < settings.REPORT_AUTHORING_N_CTX
+
     def test_the_worst_case_bank_follows_the_settings(self, monkeypatch):
         from app.core.config import settings
         from app.features.deep_research_report.utils.evidence_bank import worst_case_bank_size

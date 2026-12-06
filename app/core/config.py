@@ -400,6 +400,17 @@ class Settings(BaseSettings):
     # A report section is longer than a chat answer, so it does not reuse QA_GENERATION_MAX_ANSWER_TOKENS. A section
     # (or summary) cut off at this is written again with twice the room, then trimmed to its last complete sentence.
     REPORT_SECTION_MAX_TOKENS: int = 1600
+    # Every written section and the summary are checked sentence by sentence against the excerpts they may cite,
+    # on the model that just wrote them: a sentence no excerpt supports is removed, one cited to the wrong excerpt
+    # is re-cited (utils/citation_audit.py). About half a minute per section on a 3060.
+    REPORT_CITATION_AUDIT: bool = True
+    # The audit's reply cap: a verdict with its quotes is ~70 tokens, and the reply is sized to the sentence count
+    # under this ceiling. Retried at twice the size if cut off, then the verdicts it finished are applied (an
+    # unjudged sentence is left as written).
+    REPORT_AUDIT_MAX_TOKENS: int = 6144
+    # Excerpts the summary's audit may see. The summary cites across every section, so it needs more than one
+    # section's REPORT_SECTION_EVIDENCE_TOKENS; the documents it cites are packed first.
+    REPORT_SUMMARY_AUDIT_EVIDENCE_TOKENS: int = 24000
     # Scoping's JSON (title, scope note, up to REPORT_MAX_SECTIONS briefs, REPORT_MAX_SUB_QUESTIONS questions). 1500
     # was within a few hundred tokens of a long topic's full plan. A cut-off reply is retried once at twice this,
     # then its complete part is kept (utils/truncation.py).
@@ -437,6 +448,10 @@ class Settings(BaseSettings):
     # early, so most runs finish well under this. Each extra round costs one embedder load, one reranker
     # load and one reload of the report model.
     REPORT_MAX_GATHER_ROUNDS: int = 3
+    # Exhaustive mode: a question whose best excerpt reranks below this found nothing that answers it, even when
+    # its section has other evidence, so it is re-worded and searched again (QueryAttempt.weak). The scrubber's
+    # trust score: below it an excerpt is not taken on the reranker's word.
+    REPORT_WEAK_QUESTION_SCORE: float = 0.5
     # A section with no assigned documents at all is the gap test (`OutlineAssignment.uncovered`); this
     # caps how many follow-up queries one round may hand back for those gaps.
     REPORT_FOLLOWUP_QUERIES_PER_ROUND: int = 6

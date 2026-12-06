@@ -26,6 +26,8 @@ _KINDS = {
     "ApplianceIngesting": "ingesting",
     "EngineOfflineError": "offline",
     "InvalidPlan": "invalid",
+    # The engine refusing an approved plan (too many questions or sections): the user's to fix, message shown as is
+    "OutlineValidationError": "invalid",
     "ValueError": "invalid",
     "RunNotFound": "not_found",
     # Stopped by its user (POST /api/runs/{id}/cancel): not a failure, so the browser puts the text back

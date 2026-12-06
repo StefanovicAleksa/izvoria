@@ -28,9 +28,12 @@ from app.features.deep_research_report.utils.evidence_bank import (
     assign_by_provenance, build_section_digest, chunks_for_section, fit_bank_index, pack_section_evidence,
     rank_for_section, repair_degenerate_assignment,
 )
+from app.features.deep_research_report.utils.citation_audit import (
+    apply_verdicts, numbered_sentences, sentence_count, split_for_audit, verify_quotes,
+)
 from app.features.deep_research_report.utils.titles import clean_title
 from app.features.deep_research_report.utils.query_log import (
-    already_asked, format_attempts, normalise_query,
+    already_asked, format_attempts, normalise_query, weak_sections,
 )
 from app.features.qa_generation.utils.citation_parser import (
     build_numbered_context_block, normalize_citation_tags,
@@ -191,7 +194,7 @@ class ReportAuthoringAPI:
         try:
             loaded_model = self._acquire()
             try:
-                asked_block = format_attempts(asked or [])
+                asked_block = format_attempts(asked or [], settings.REPORT_WEAK_QUESTION_SCORE)
                 has_documents = any(entry.anchor_kind is not AnchorKind.TIME for entry in evidence)
                 budget = self._adapter.get_outline_index_budget(loaded_model, plan, asked_block, has_documents)
                 bank_index, left_out = fit_bank_index(
@@ -239,9 +242,17 @@ class ReportAuthoringAPI:
             )
 
             result = OutlineAssignment(sections=cleaned, follow_ups=assignment.follow_ups)
-            return result.model_copy(update={
-                "follow_ups": self._fresh_follow_ups(result.uncovered, result.follow_ups, asked)
-            })
+            # The model may only send a covered section back to gathering for a question its search left
+            # unanswered; anything else it adds for a covered section would buy a round that finds nothing new
+            open_keys = {s.key for s in result.uncovered} | weak_sections(
+                asked or [], settings.REPORT_WEAK_QUESTION_SCORE)
+            follow_ups = [f for f in result.follow_ups if f.section_key in open_keys]
+            fresh = self._fresh_follow_ups(result.uncovered, follow_ups, asked)
+            weak_only = [f for f in fresh if f.section_key not in {s.key for s in result.uncovered}]
+            if weak_only:
+                logger.info(f"Report {plan.report_id}: {len(weak_only)} follow-up(s) for question(s) whose "
+                            f"search found nothing that answers them.")
+            return result.model_copy(update={"follow_ups": fresh})
 
         except Exception as e:
             raise map_report_error(e, context=f"Optimising the outline of report {plan.report_id}") from e
@@ -361,6 +372,11 @@ class ReportAuthoringAPI:
                     outline_context=outline_context,
                     has_documents=has_documents,
                 )
+                # Checked against exactly the excerpts the writer saw, on the model that wrote it
+                body = self.audit_citations(
+                    loaded_model, self._normalized(body, allowed), packed,
+                    f"section {section.key!r} of report {report_id}",
+                )
             finally:
                 self._release(loaded_model, release_after)
 
@@ -381,6 +397,46 @@ class ReportAuthoringAPI:
         the very start is removed; sub-headings inside the body are the model's own structure and stay.
         """
         return _LEADING_HEADING.sub("", body, count=1)
+
+    def _normalized(self, body: str, allowed: List[int]) -> str:
+        stripped = self._strip_leading_heading(body.strip()).strip()
+        return normalize_citation_tags(stripped, len(allowed), valid_numbers=set(allowed))
+
+    def audit_citations(self, loaded_model: LoadedModel, text: str,
+                        excerpts: List[Tuple[int, RetrievedChunk]], what: str) -> str:
+        """
+        `text` with every sentence checked against `excerpts`: a claim no excerpt states is removed, and a claim's
+        citations become the excerpts that state it (utils/citation_audit.py). The model must quote each
+        supporting excerpt, and a document counts only if its quote is really in its text (verify_quotes).
+
+        normalize_citation_tags only proves a number is allowed. This proves the document says it: the step that
+        keeps "every claim traceable to its source" true rather than merely formatted. A reply that cannot be
+        parsed leaves the text as written (logged): the audit is a second check, and the sentences still carry
+        citations the writer was restricted to.
+        """
+        if not settings.REPORT_CITATION_AUDIT or not text.strip():
+            return text
+        segments = split_for_audit(text)
+        count = sentence_count(segments)
+        if count == 0:
+            return text
+        evidence_block = build_numbered_context_block(excerpts).formatted_text
+        try:
+            verdicts = self._adapter.audit_citations(loaded_model, numbered_sentences(segments), count,
+                                                     evidence_block)
+        except JSONPlanParseError as e:
+            logger.error(f"Citation audit of {what} gave no usable reply; kept as written. {e}")
+            return text
+
+        verdicts = verify_quotes(verdicts, {number: chunk.raw_text for number, chunk in excerpts})
+        outcome = apply_verdicts(segments, verdicts, [number for number, _ in excerpts])
+        logger.info(
+            f"Citation audit of {what}: {len(verdicts)}/{count} sentence(s) judged, {len(outcome.removed)} "
+            f"removed as unsupported, {outcome.recited} re-cited."
+        )
+        for sentence in outcome.removed:
+            logger.info(f"  removed: {sentence[:200]}")
+        return outcome.text
 
     def _persist_written_section(
             self,
@@ -436,6 +492,8 @@ class ReportAuthoringAPI:
             topic: str,
             sections: List[ReportSection],
             release_after: bool = True,
+            evidence: Optional[List[EvidenceEntry]] = None,
+            chunk_lookup: Optional[Dict[uuid.UUID, RetrievedChunk]] = None,
     ) -> str:
         """
         Writes the summary from the sections' own prose, restricted to the numbers they already cite.
@@ -443,6 +501,10 @@ class ReportAuthoringAPI:
         The summary is the one place in a report that synthesises across sections, which makes it the
         easiest place to assert a connection no single source supports. Both restrictions exist for that:
         it never sees raw evidence, and its citations are validated against the body's.
+
+        Validated is not verified: a summary once credited a finding to an allowed but wrong document. Given the
+        bank (`evidence`, `chunk_lookup`), the summary is then audited against the excerpts of every document the
+        report cites, the ones it cites itself packed first.
         """
         written = [s for s in sections if s.status == SectionStatus.WRITTEN and s.markdown_body.strip()]
         if not written:
@@ -459,13 +521,35 @@ class ReportAuthoringAPI:
                     section_digest=build_section_digest([(s.title, s.markdown_body) for s in written]),
                     allowed_doc_numbers=allowed,
                 )
+                summary = normalize_citation_tags(summary.strip(), len(allowed), valid_numbers=set(allowed))
+                if evidence and chunk_lookup:
+                    summary = self._audit_summary(loaded_model, summary, allowed, evidence, chunk_lookup)
             finally:
                 self._release(loaded_model, release_after)
 
-            return normalize_citation_tags(summary.strip(), len(allowed), valid_numbers=set(allowed))
+            return summary
 
         except Exception as e:
             raise map_report_error(e, context=f"Writing the executive summary of '{topic}'") from e
+
+    def _audit_summary(self, loaded_model: LoadedModel, summary: str, allowed: List[int],
+                       evidence: List[EvidenceEntry], chunk_lookup: Dict[uuid.UUID, RetrievedChunk]) -> str:
+        entries = {e.doc_number: e for e in evidence}
+        cited = list(dict.fromkeys(self._cited_numbers(summary)))
+        order = cited + [n for n in allowed if n not in set(cited)]
+        pairs = []
+        for number in order:
+            entry = entries.get(number)
+            chunk = chunk_lookup.get(entry.chunk_id) if entry is not None else None
+            if chunk is not None:
+                pairs.append((number, chunk))
+        packed = sorted(pack_section_evidence(
+            pairs, settings.REPORT_SUMMARY_AUDIT_EVIDENCE_TOKENS,
+            lambda text: self._adapter.count_tokens(loaded_model, text),
+        ), key=lambda pair: pair[0])
+        if not packed:
+            return summary
+        return self.audit_citations(loaded_model, summary, packed, "the executive summary")
 
     def render_and_finalize(self, report_id: uuid.UUID, executive_summary: str) -> Report:
         """

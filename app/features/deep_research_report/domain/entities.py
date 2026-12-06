@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -76,6 +76,20 @@ class OutlineSection(BaseModel):
     model_config = ConfigDict(frozen=True)
 
 
+class CitationVerdict(BaseModel):
+    """
+    The citation audit's judgement of one written sentence: whether it claims anything checkable, and which
+    excerpts state it. An empty `supported_by` on a claim means no excerpt does, and the sentence is removed.
+    """
+    model_config = ConfigDict(frozen=True)
+
+    claim: bool
+    supported_by: Tuple[int, ...] = ()
+    # The phrase the model quoted from each supporting excerpt, parallel to `supported_by`. The quote is what makes
+    # the verdict checkable: a document counts only if its quote is really in its text (verify_quotes).
+    quotes: Tuple[str, ...] = ()
+
+
 class FollowUpQuery(BaseModel):
     """
     A search to run in the next gathering round, for a section the last round could not support.
@@ -111,8 +125,16 @@ class QueryAttempt(BaseModel):
     text: str
     round_index: int
     chunks_added: int = 0
+    # The section the query searched for, when known
+    section_key: Optional[str] = None
+    # The best reranker score among the excerpts it returned (0.0 for none); None when unscored (reranker failed)
+    best_score: Optional[float] = None
 
     model_config = ConfigDict(frozen=True)
+
+    def is_weak(self, threshold: float) -> bool:
+        """Its best match is below `threshold`: the search found nothing that answers it. Unscored is not weak."""
+        return self.best_score is not None and self.best_score < threshold
 
 
 class OutlineAssignment(BaseModel):
