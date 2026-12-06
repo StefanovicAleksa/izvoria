@@ -102,7 +102,13 @@ class StorageAPI:
                 file_id=file_id,
                 file=new_file
             )
-            return self.repository.create(new_source)
+            try:
+                return self.repository.create(new_source)
+            except Exception:
+                # The vault copy has no row pointing at it now; left behind it is gigabytes nothing can find
+                if not delete_original:
+                    Path(dest_path).unlink(missing_ok=True)
+                raise
         except SourceLanguageConflict:
             raise
         except Exception as e:

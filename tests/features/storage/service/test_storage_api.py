@@ -207,6 +207,8 @@ class TestStorageAPI:
 
         with pytest.raises(StorageError, match="DB Crashed"):
             api.ingest_local_file("video.mp4", SourceType.VIDEO)
+        # The vault copy no row points to is removed (Path is patched, so the unlink lands on the mock)
+        mock_path_obj.unlink.assert_called_once_with(missing_ok=True)
 
     def test_delete_raw_file_removes_record_and_physical_file(self, api):
         repo_mock = cast(Mock, api.repository)
