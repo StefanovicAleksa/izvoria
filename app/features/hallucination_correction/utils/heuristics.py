@@ -28,8 +28,16 @@ class CorrectionHeuristicsEngine:
         If is_hallucination is False, the reason string is empty.
         """
         segment_duration = segment.end_sec - segment.start_sec
-        if segment_duration <= 0:
+        if segment_duration < 0:
             raise CorruptSegmentDataError(f"Segment has impossible duration: {segment_duration}s")
+        if segment_duration == 0:
+            # Not from Whisper itself: the diarization aligner splits a segment at speaker changes, and a one-word
+            # piece whose word Whisper timed as an instant has no length. A resumed batch runs this check again on
+            # that aligned transcript, so the instant is judged by whether it falls inside speech, not rejected.
+            in_speech = any(v.start_sec <= segment.start_sec <= v.end_sec for v in vad_map.segments)
+            if not in_speech:
+                return True, "vad"
+            return CorrectionHeuristicsEngine._judge_text(segment, config)
 
         # ==========================================
         # STEP 1: VAD STRICT INTERSECTION
@@ -57,6 +65,11 @@ class CorrectionHeuristicsEngine:
         if overlap_ratio < config.min_vad_overlap_ratio:
             return True, "vad"
 
+        return CorrectionHeuristicsEngine._judge_text(segment, config)
+
+    @staticmethod
+    def _judge_text(segment: TranscriptSegment, config: CorrectionConfig) -> Tuple[bool, str]:
+        """Steps 2 and 3, which look at Whisper's own confidence and the words, not at the timing."""
         # ==========================================
         # STEP 2: WHISPER METADATA MATH
         # ==========================================

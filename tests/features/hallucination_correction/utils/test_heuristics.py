@@ -52,6 +52,19 @@ class TestCorrectionHeuristicsEngine:
         with pytest.raises(CorruptSegmentDataError):
             CorrectionHeuristicsEngine.evaluate_segment(segment, vad_map, config)
 
+    def test_zero_length_piece_inside_speech_is_kept(self, vad_map, config):
+        """A one-word piece the diarization aligner split off, timed as an instant, inside speech."""
+        segment = TranscriptSegment(start_sec=2.0, end_sec=2.0, text="Right.")
+        assert CorrectionHeuristicsEngine.evaluate_segment(segment, vad_map, config) == (False, "")
+
+    def test_zero_length_piece_in_silence_is_removed(self, vad_map, config):
+        segment = TranscriptSegment(start_sec=4.0, end_sec=4.0, text="Right.")
+        assert CorrectionHeuristicsEngine.evaluate_segment(segment, vad_map, config) == (True, "vad")
+
+    def test_zero_length_piece_still_goes_through_the_blacklist(self, vad_map, config):
+        segment = TranscriptSegment(start_sec=2.0, end_sec=2.0, text="Subscribe")
+        assert CorrectionHeuristicsEngine.evaluate_segment(segment, vad_map, config) == (True, "regex")
+
     def test_evaluate_segment_fails_vad_intersection(self, vad_map, config):
         """Segment falls completely inside the dead air gap (3.0s to 5.0s)."""
         segment = TranscriptSegment(start_sec=3.5, end_sec=4.5, text="I am a ghost.")
