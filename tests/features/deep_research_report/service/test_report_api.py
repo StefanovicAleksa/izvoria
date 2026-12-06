@@ -366,6 +366,18 @@ class TestSearchHistory:
         assert [f.text for f in assignment.follow_ups] == ["single print rejection tail"]
         assert "WEAK" in adapter.optimize_outline.call_args.args[3]
 
+    def test_a_weak_question_the_model_wrote_nothing_for_gets_the_derived_query(self, api, adapter):
+        plan = ResearchPlan(report_id=uuid.uuid4(), topic="t", sections=[
+            OutlineSection(key="s1", title="Weekly levels", brief="Multi-day references", order_index=0)])
+        adapter.optimize_outline.return_value = OutlineAssignment(sections=[
+            OutlineSection(key="s1", title="Weekly levels", brief="Multi-day references", order_index=0,
+                           evidence_doc_numbers=[1])])
+        asked = [QueryAttempt(text="do weekly levels matter", round_index=1, section_key="s1", best_score=0.30)]
+
+        assignment = api.optimize_outline(plan, [_evidence(_chunk(), doc_number=1)], asked=asked)
+
+        assert [f.text for f in assignment.follow_ups] == ["Weekly levels. Multi-day references."]
+
     def test_a_covered_section_with_well_answered_questions_is_not_reopened(self, api, adapter):
         """A follow-up the model adds for a section whose searches answered it would buy a round for nothing."""
         plan = ResearchPlan(report_id=uuid.uuid4(), topic="t",

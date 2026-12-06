@@ -247,7 +247,10 @@ class ReportAuthoringAPI:
             open_keys = {s.key for s in result.uncovered} | weak_sections(
                 asked or [], settings.REPORT_WEAK_QUESTION_SCORE)
             follow_ups = [f for f in result.follow_ups if f.section_key in open_keys]
-            fresh = self._fresh_follow_ups(result.uncovered, follow_ups, asked)
+            # A weak question the model wrote nothing for still gets the derived query, as an empty section does
+            # (it did: the 2026-12-06 run's weekly-levels question scored 0.30 and the model left it)
+            reopened = [s for s in result.sections if s.key in open_keys]
+            fresh = self._fresh_follow_ups(reopened, follow_ups, asked)
             weak_only = [f for f in fresh if f.section_key not in {s.key for s in result.uncovered}]
             if weak_only:
                 logger.info(f"Report {plan.report_id}: {len(weak_only)} follow-up(s) for question(s) whose "
