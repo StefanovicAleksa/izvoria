@@ -24,29 +24,12 @@ from typing import Callable, Iterable, List, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
-# Every vault file of the given sources: the original, its extracted audio, per-chunk clips and the frames visual
-# analysis read (file ids inside extracted_chunk_frames.frames). Returns (files.id, files.file_path).
-SOURCE_FILES_SQL = """
-WITH matched AS (SELECT id, file_id FROM sources WHERE id = ANY(%(source_ids)s::uuid[]))
-SELECT f.id, f.file_path FROM files f WHERE f.id IN (
-    SELECT file_id FROM matched
-    UNION SELECT extracted_file_id FROM audio_extractions WHERE source_id IN (SELECT id FROM matched)
-    UNION SELECT extracted_file_id FROM video_clips WHERE source_id IN (SELECT id FROM matched)
-    UNION SELECT (frame ->> 'file_id')::uuid
-          FROM extracted_chunk_frames e, jsonb_array_elements(
-              CASE WHEN jsonb_typeof(e.frames) = 'array' THEN e.frames ELSE '[]'::jsonb END) AS frame
-          WHERE e.source_id IN (SELECT id FROM matched) AND frame ? 'file_id'
+# What a source owns is defined once, in the app (standard library only, so the gateway can import it)
+from app.features.source_removal.utils.removal_sql import (  # noqa: E402
+    SOURCE_FILES_SQL, UNFINISHED_SOURCES_SQL, unlink_inside,
 )
-"""
 
 SOURCES_BY_HASH_SQL = "SELECT id FROM sources WHERE content_hash = ANY(%(hashes)s)"
-
-# A source of a stopped batch that never reached the index: created while the batch ran, and without a single chunk
-UNFINISHED_SOURCES_SQL = """
-SELECT s.id FROM sources s
-WHERE s.created_at >= %(since)s
-  AND NOT EXISTS (SELECT 1 FROM vector_chunks c WHERE c.source_id = s.id)
-"""
 
 # (firm) -> an open DB-API connection to that firm's database
 Connect = Callable[[str], object]
@@ -113,40 +96,6 @@ def remove_sources(connection, source_ids: Sequence) -> List[str]:
         connection.rollback()
         raise
     return [path for _, path in files]
-
-
-def unlink_inside(paths: Iterable[str], vault_root: Path) -> int:
-    """
-    Deletes each file that lies inside the vault (never through a symlink, never outside it), then the folders left
-    empty, up to the vault itself. Returns how many files were removed.
-    """
-    root = Path(vault_root).resolve()
-    removed = 0
-    for raw in paths:
-        path = Path(raw)
-        try:
-            resolved = path.resolve()
-        except OSError:
-            continue
-        if root not in resolved.parents or path.is_symlink():
-            logger.warning(f"Not removing {raw}: it is not a file inside {root}.")
-            continue
-        try:
-            resolved.unlink()
-            removed += 1
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            logger.warning(f"Could not remove {raw}: {exc}")
-            continue
-        parent = resolved.parent
-        while parent != root and root in parent.parents:
-            try:
-                parent.rmdir()  # only when empty
-            except OSError:
-                break
-            parent = parent.parent
-    return removed
 
 
 def postgres_connector(env=None, password: Callable[[], object] = lambda: None) -> Connect:

@@ -24,6 +24,8 @@ from app.core.model_manager.domain.entities import ModelManifest
 from app.core.model_manager.domain.enums import ModelType
 
 from app.features.storage.data.file_manager import FileManager
+from app.features.source_removal.data.source_removal_repository import PostgresSourceRemovalRepository
+from app.features.source_removal.service.source_removal_api import SourceRemovalAPI
 from app.features.storage.data.repositories import StorageRepository
 from app.features.storage.service.storage_api import StorageAPI
 from app.features.scanner.service.scanner import FileScanner
@@ -682,6 +684,10 @@ class IzvoriaBootstrapper:
             storage_compaction_phase=storage_compaction_phase,
             source_profile_api=source_profile_api,
             rag_storage_service=rag_storage_service,
+            source_removal_api=SourceRemovalAPI(
+                PostgresSourceRemovalRepository(db), vault_root=(FileManager(vault_dir) if vault_dir else FileManager()).base_path
+            ),
+            job_manager=job_manager,
         )
 
         logger.info("Izvoria Bootstrapper successfully constructed the Engine container.")

@@ -3,7 +3,8 @@
 import logging
 import traceback
 import uuid
-from typing import Any, Callable, List, Optional
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, List, Optional
 
 from app.core.jobs.domain.entities import CancellationToken, Job, JobRequest
 from app.core.jobs.domain.interfaces import IJobRepository
@@ -33,6 +34,24 @@ class JobManager:
         """
         self._repo = repository
         self._progress_listener = progress_listener
+        # A batch-wide stop signal every run_job honours (see cancellation()). An instance attribute, not a
+        # thread-local: clip extraction and RAG indexing call run_job from worker threads of the same batch.
+        self._ambient_token: Optional[CancellationToken] = None
+
+    @contextmanager
+    def cancellation(self, token: Optional[CancellationToken]) -> Iterator[None]:
+        """
+        Makes `token` the default cancel token of every run_job inside the block, so stopping an ingestion batch
+        needs no change to the phases: each remaining per-file job raises JobCancelled before it creates a row or
+        starts work. An explicit `cancel_token` argument still wins. Safe only because ingestion runs one batch
+        at a time on an engine.
+        """
+        previous = self._ambient_token
+        self._ambient_token = token
+        try:
+            yield
+        finally:
+            self._ambient_token = previous
 
     def run_job(
             self,
@@ -51,6 +70,8 @@ class JobManager:
         unit of work here is whatever the feature does, and interrupting mid-generation is not something
         llama.cpp offers. Granularity is therefore one job -- which for a report is one section.
         """
+        if cancel_token is None:
+            cancel_token = self._ambient_token
         if cancel_token is not None and cancel_token.is_cancelled:
             logger.info(f"Skipping {request.job_type.value}: the run was cancelled.")
             self._notify(request, PROGRESS_CANCELLED)

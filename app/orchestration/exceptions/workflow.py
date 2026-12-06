@@ -18,3 +18,13 @@ class WorkflowExecutionError(WorkflowError):
     to the underlying JobManager to lock the pipeline).
     """
     pass
+
+class IngestionCancelled(WorkflowError):
+    """
+    Raised by a batch pipeline at the first checkpoint after its cancel token was set. Carries the phase results
+    gathered so far (`partial_results`), so the engine can still report what the batch did. Never wrapped in
+    WorkflowExecutionError: a stop is not a failure.
+    """
+    def __init__(self, message: str, partial_results=None):
+        super().__init__(message)
+        self.partial_results = partial_results or {}

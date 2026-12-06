@@ -39,6 +39,13 @@ class AsyncModelService:
         except Exception as e:
             raise map_model_manager_error(e) from e
 
+    def wait_for_preloads(self, timeout: float = 300.0) -> bool:
+        """Waits for every preload submitted so far to finish; see BackgroundModelWorker.wait_for_preloads."""
+        try:
+            return self._worker.wait_for_preloads(timeout)
+        except Exception as e:
+            raise map_model_manager_error(e) from e
+
     def release_all(self) -> None:
         """Evicts every resident model. Used by the engine after ingestion or a failed live call."""
         try:

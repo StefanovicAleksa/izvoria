@@ -339,3 +339,48 @@ class TestProgressDetail:
         manager.run_job(JobRequest(job_type=JobType.RAG_RETRIEVAL), Mock(return_value=None))
 
         assert listener.call_args.args[3] is None
+
+
+class TestAmbientCancellation:
+    """JobManager.cancellation: a batch-wide token every run_job honours, explicit tokens still winning."""
+
+    @pytest.fixture
+    def repo(self):
+        return Mock()
+
+    def test_a_cancelled_ambient_token_stops_a_job_before_its_row_exists(self, repo):
+        from app.core.jobs.domain.entities import CancellationToken
+        from app.core.jobs.exceptions.execution import JobCancelled
+        manager = JobManager(repo)
+        token = CancellationToken()
+        token.cancel()
+        work = Mock()
+
+        with manager.cancellation(token):
+            with pytest.raises(JobCancelled):
+                manager.run_job(JobRequest(job_type=JobType.FILE_INGEST), work)
+
+        repo.create_job.assert_not_called()
+        work.assert_not_called()
+
+    def test_the_ambient_token_is_restored_after_the_block(self, repo):
+        from app.core.jobs.domain.entities import CancellationToken
+        manager = JobManager(repo)
+        with manager.cancellation(CancellationToken()):
+            pass
+        assert manager._ambient_token is None
+
+    def test_an_explicit_token_wins_over_the_ambient_one(self, repo):
+        from app.core.jobs.domain.entities import CancellationToken
+        job = Mock(id=uuid.uuid4())
+        repo.create_job.return_value = job
+        repo.start_job.return_value = job
+        manager = JobManager(repo)
+        stopped = CancellationToken()
+        stopped.cancel()
+
+        with manager.cancellation(stopped):
+            result = manager.run_job(JobRequest(job_type=JobType.FILE_INGEST), lambda: {"ok": 1},
+                                     cancel_token=CancellationToken())
+
+        assert result == {"ok": 1}

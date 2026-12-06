@@ -38,8 +38,16 @@ class IngestionReport(BaseModel):
     # Freed by dropping indexed recordings' WAVs and swapping their originals for compact copies
     storage_bytes_saved: int = 0
 
-    model_config = ConfigDict(frozen=True)
+    # Files of the batch's own kind among those scanned (a Video batch over a mixed folder scans everything), and
+    # the scanned files of other kinds the batch left out, by kind: video, audio, document, image, other
+    files_of_kind: int = 0
+    skipped_by_kind: Dict[str, int] = Field(default_factory=dict)
 
+    # A stopped batch: the files that had not reached the index were removed again (sources, rows, vault files)
+    cancelled: bool = False
+    removed_unfinished: int = 0
+
+    model_config = ConfigDict(frozen=True)
 
 class StorageCompactionReport(BaseModel):
     """What `IzvoriaEngine.compact_storage` freed (or, as a dry run, would free) across the indexed recordings."""

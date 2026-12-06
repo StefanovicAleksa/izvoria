@@ -1,6 +1,9 @@
 # Canvas: batch_audio_pipeline_v2
 # Path: app/orchestration/service/pipelines/batch_audio_pipeline.py
 
+from typing import Optional, Sequence, Union
+from app.core.jobs.domain.entities import CancellationToken
+from app.orchestration.exceptions.workflow import IngestionCancelled
 import logging
 import uuid
 from pathlib import Path
@@ -91,14 +94,31 @@ class BatchAudioPipeline:
                 logger.error(f"Failed to discard pending preload for {type(phase).__name__}: {e}")
 
     def process_directory(self, target_directory: str) -> Dict[PipelinePhase, PhaseBatchResult]:
+        """The whole batch from one folder; see process()."""
+        return self.process(target_directory)
+
+    def _checkpoint(self, pipeline_results: Dict[PipelinePhase, PhaseBatchResult]) -> None:
+        """
+        Stops the batch between phases once its cancel token is set. Raised inside the try, so the finally
+        discards any preload already fired, exactly as an exception would (no orphaned preload can wedge the
+        next acquire). Per-file jobs already refuse to start once the token is set (JobManager.cancellation).
+        """
+        token = getattr(self, "_cancel_token", None)
+        if token is not None and token.is_cancelled:
+            raise IngestionCancelled("Ingestion was stopped.", partial_results=dict(pipeline_results))
+
+    def process(self, targets: Union[str, Sequence[str]],
+                cancel_token: Optional[CancellationToken] = None) -> Dict[PipelinePhase, PhaseBatchResult]:
         pipeline_results: Dict[PipelinePhase, PhaseBatchResult] = {}
+        target_directory = targets if isinstance(targets, str) else "; ".join(str(t) for t in targets)
+        self._cancel_token = cancel_token
         logger.info(f"========== Starting Izvoria Audio Batch Pipeline for [{target_directory}] ==========")
 
         try:
             # ==========================================
             # PHASE 1: DIRECTORY SCAN
             # ==========================================
-            scan_result = self._scan_phase.execute(target_directory)
+            scan_result = self._scan_phase.execute(targets)
             pipeline_results[PipelinePhase.SCAN] = scan_result
             if scan_result.status == PhaseStatus.FAILED:
                 raise WorkflowStateError(f"Pipeline halted: Scan phase failed. Errors: {scan_result.errors}")
@@ -117,6 +137,7 @@ class BatchAudioPipeline:
                 logger.info("No audio files detected in target directory. Halting pipeline.")
                 return pipeline_results
 
+            self._checkpoint(pipeline_results)
             ingest_result = self._ingest_phase.execute(audio_file_paths, SourceType.AUDIO)
             pipeline_results[PipelinePhase.INGEST] = ingest_result
             if ingest_result.status == PhaseStatus.FAILED:
@@ -135,7 +156,9 @@ class BatchAudioPipeline:
             # ==========================================
             # Audio files are converted to the same 16kHz mono WAV videos get, so every later
             # phase reads identical, already-resampled samples instead of re-decoding the original.
+            self._checkpoint(pipeline_results)
             self._vad_phase.preload_model()
+            self._checkpoint(pipeline_results)
             extraction_result = self._extract_audio.execute(audio_source_ids)
             pipeline_results[PipelinePhase.AUDIO_EXTRACTION] = extraction_result
             if extraction_result.status == PhaseStatus.FAILED:
@@ -150,6 +173,7 @@ class BatchAudioPipeline:
             # ==========================================
             # PHASE 4: VOICE ACTIVITY DETECTION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             vad_result = self._vad_phase.execute(successful_extraction_items)
             pipeline_results[PipelinePhase.VAD] = vad_result
 
@@ -160,13 +184,16 @@ class BatchAudioPipeline:
             # ==========================================
             # PHASE 4.5: DOMAIN ADAPTATION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             domain_result = self._domain_adaptation_phase.execute(successful_vad_items)
             pipeline_results[PipelinePhase.DOMAIN_ADAPTATION] = domain_result
 
             # ==========================================
             # PHASE 5: TRANSCRIPTION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._transcribe_phase.preload_model()
+            self._checkpoint(pipeline_results)
             transcribe_result = self._transcribe_phase.execute(successful_vad_items)
             pipeline_results[PipelinePhase.TRANSCRIBE] = transcribe_result
 
@@ -177,6 +204,7 @@ class BatchAudioPipeline:
             # ==========================================
             # PHASE 5.5: HALLUCINATION CORRECTION (CPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             correction_result = self._hallucination_correction_phase.execute(successful_transcribe_items)
             pipeline_results[PipelinePhase.HALLUCINATION_CORRECTION] = correction_result
 
@@ -187,7 +215,9 @@ class BatchAudioPipeline:
             # ==========================================
             # PHASE 6: DIARIZATION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._diarize_phase.preload_model()
+            self._checkpoint(pipeline_results)
             diarize_result = self._diarize_phase.execute(successful_correction_items)
             pipeline_results[PipelinePhase.DIARIZE] = diarize_result
 
@@ -198,7 +228,9 @@ class BatchAudioPipeline:
             # ==========================================
             # PHASE 7: SENTENCE RECONSTRUCTION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._sentence_reconstruction_phase.preload_model()
+            self._checkpoint(pipeline_results)
             sentence_result = self._sentence_reconstruction_phase.execute(successful_diarize_items)
             pipeline_results[PipelinePhase.SENTENCE_RECONSTRUCTION] = sentence_result
 
@@ -209,7 +241,9 @@ class BatchAudioPipeline:
             # ==========================================
             # PHASE 8: DOMAIN PHONETIC CORRECTION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._domain_phonetic_correction_phase.preload_model()
+            self._checkpoint(pipeline_results)
             phonetic_result = self._domain_phonetic_correction_phase.execute(
                 reconstruction_results=successful_sentence_items)
             pipeline_results[PipelinePhase.DOMAIN_PHONETIC_CORRECTION] = phonetic_result
@@ -221,7 +255,9 @@ class BatchAudioPipeline:
             # ==========================================
             # PHASE 9: CONTEXTUAL RETRIEVAL (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._contextual_retrieval_phase.preload_model()
+            self._checkpoint(pipeline_results)
             contextual_result = self._contextual_retrieval_phase.execute(successful_phonetic_items)
             pipeline_results[PipelinePhase.CONTEXTUAL_RETRIEVAL] = contextual_result
 
@@ -234,8 +270,10 @@ class BatchAudioPipeline:
             # ==========================================
             # PHASE 15: CONTEXT UNIFICATION (CPU BOUND / NO-VRAM)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._rag_indexing_phase.preload_model()
 
+            self._checkpoint(pipeline_results)
             unification_result = self._context_unification_phase.execute(successful_contextual_items)
             pipeline_results[PipelinePhase.CONTEXT_UNIFICATION] = unification_result
 
@@ -246,6 +284,7 @@ class BatchAudioPipeline:
             # ==========================================
             # PHASE 16: RAG INDEXING (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             rag_indexing_result = self._rag_indexing_phase.execute(successful_unification_items)
             pipeline_results[PipelinePhase.RAG_INDEXING] = rag_indexing_result
 
@@ -259,6 +298,8 @@ class BatchAudioPipeline:
             logger.info(f"========== Audio Pipeline Completed for Batch [{target_directory}] ==========")
             return pipeline_results
 
+        except IngestionCancelled:
+            raise
         except WorkflowStateError as e:
             logger.error(f"Workflow State Error: {e}")
             raise e
@@ -266,4 +307,5 @@ class BatchAudioPipeline:
             logger.error(f"Critical Pipeline Crash: {e}")
             raise WorkflowExecutionError(f"Critical Pipeline Crash: {str(e)}", original_exception=e) from e
         finally:
+            self._cancel_token = None
             self._discard_pending_preloads()

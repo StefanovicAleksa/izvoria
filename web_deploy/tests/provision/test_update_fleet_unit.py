@@ -47,6 +47,10 @@ class TestTouches:
     def test_dependencies_or_box_setup_need_provisioning(self, path):
         assert touches([path], PROVISION_PATHS)
 
+    def test_the_removal_sql_the_gateway_imports_needs_a_gateway_restart(self):
+        assert touches(["app/features/source_removal/utils/removal_sql.py"], GATEWAY_PATHS)
+        assert not touches(["app/features/source_removal/service/source_removal_api.py"], GATEWAY_PATHS)
+
     def test_gateway_code_needs_a_gateway_restart(self):
         assert touches(["web_deploy/gateway/vast_pool.py"], GATEWAY_PATHS)
         assert touches(["deploy/gateway/vast_client.py"], GATEWAY_PATHS)

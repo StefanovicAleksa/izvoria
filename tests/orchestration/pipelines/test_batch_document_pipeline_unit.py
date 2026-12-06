@@ -118,3 +118,54 @@ class TestBatchDocumentPipeline:
         phases["contextualization"].execute.assert_not_called()
         phases["contextualization"].discard_preload.assert_called_once_with()
         phases["rag_indexing"].discard_preload.assert_called_once_with()
+
+
+class TestBatchDocumentPipelineCancellation:
+    """A cancel token set mid-batch stops at the next checkpoint, unwrapped, with fired preloads discarded."""
+
+    @pytest.fixture
+    def phases(self):
+        return {name: Mock() for name in PHASE_NAMES}
+
+    @pytest.fixture
+    def pipeline(self, phases):
+        return BatchDocumentPipeline(
+            scan_phase=phases["scan"], ingest_phase=phases["ingest"], document_conversion_phase=phases["conversion"],
+            document_contextualization_phase=phases["contextualization"],
+            context_unification_phase=phases["unification"], rag_indexing_phase=phases["rag_indexing"],
+        )
+
+    def test_a_stop_during_conversion_raises_ingestion_cancelled_with_partial_results(self, pipeline, phases):
+        from app.core.jobs.domain.entities import CancellationToken
+        from app.orchestration.exceptions.workflow import IngestionCancelled
+        source_id = uuid.uuid4()
+        token = CancellationToken()
+        TestBatchDocumentPipeline()._happy(phases, source_id)
+        original = phases["conversion"].execute.return_value
+
+        def convert_then_stop(ids):
+            token.cancel()
+            return original
+        phases["conversion"].execute.side_effect = convert_then_stop
+
+        with pytest.raises(IngestionCancelled) as stopped:
+            pipeline.process(["/in/lease.PDF"], cancel_token=token)
+
+        assert PipelinePhase.DOCUMENT_CONVERSION in stopped.value.partial_results
+        phases["contextualization"].execute.assert_not_called()
+        phases["rag_indexing"].execute.assert_not_called()
+        # The SLM preload fired before conversion is discarded on the way out
+        phases["contextualization"].discard_preload.assert_called()
+        phases["scan"].execute.assert_called_once_with(["/in/lease.PDF"])
+
+    def test_a_token_set_before_the_run_stops_after_the_scan(self, pipeline, phases):
+        from app.core.jobs.domain.entities import CancellationToken
+        from app.orchestration.exceptions.workflow import IngestionCancelled
+        TestBatchDocumentPipeline()._happy(phases, uuid.uuid4())
+        token = CancellationToken()
+        token.cancel()
+
+        with pytest.raises(IngestionCancelled):
+            pipeline.process("/in", cancel_token=token)
+        phases["ingest"].execute.assert_not_called()
+        assert pipeline._cancel_token is None

@@ -6,8 +6,10 @@ import threading
 import time
 import uuid
 import gc
-from contextlib import contextmanager
-from typing import Dict, List, Optional, Tuple
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 
 from app.core.config import settings
@@ -39,6 +41,13 @@ from app.features.search_history.service.search_history_api import SearchHistory
 from app.features.search_history.domain.entities import SearchRecord, SearchRecordSummary
 from app.features.search_history.domain.enums import SearchHistoryMode
 from app.core.jobs.domain.entities import CancellationToken
+from app.core.jobs.service.manager import JobManager
+from app.features.domain_adaptation.domain.entities import GlossaryChoice
+from app.features.domain_adaptation.service.glossary_scope import glossary_scope
+from app.features.scanner.utils.filters import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+from app.features.source_removal.domain.entities import SourceRemovalReport
+from app.features.source_removal.service.source_removal_api import SourceRemovalAPI
+from app.orchestration.exceptions.workflow import IngestionCancelled
 from app.features.deep_research_report.domain.entities import (
     CorpusDigest, Report, ReportSummary, ResearchPlan, ResearchPlanProposal,
 )
@@ -94,7 +103,9 @@ class IzvoriaEngine(IIzvoriaEngine):
             clip_extractor_api: Optional[ClipExtractorAPI] = None,
             storage_compaction_phase: Optional[StorageCompactionPhase] = None,
             source_profile_api: Optional[SourceProfileAPI] = None,
-            rag_storage_service: Optional[RAGStorageService] = None
+            rag_storage_service: Optional[RAGStorageService] = None,
+            source_removal_api: Optional[SourceRemovalAPI] = None,
+            job_manager: Optional[JobManager] = None
     ):
         """
         `database` is the firm's database on the hosted API (default: the appliance's). `owns_model_service=False`
@@ -124,6 +135,10 @@ class IzvoriaEngine(IIzvoriaEngine):
         self._storage_compaction_phase = storage_compaction_phase
         self._source_profile_api = source_profile_api
         self._rag_storage_service = rag_storage_service
+        self._source_removal_api = source_removal_api
+        self._job_manager = job_manager
+        # The running batch's stop signal; set from whichever thread asks to stop (cancel_ingestion)
+        self._ingest_cancel: Optional[CancellationToken] = None
         self._concurrent = settings.ENGINE_CONCURRENT_LIVE if concurrent_live is None else concurrent_live
         self._report_cap = max(1, report_max_concurrent if report_max_concurrent is not None
                                else settings.REPORT_MAX_CONCURRENT)
@@ -228,7 +243,7 @@ class IzvoriaEngine(IIzvoriaEngine):
     # VRAM ORCHESTRATION GUARDS
     # ==========================================
 
-    def _prepare_for_ingestion(self) -> None:
+    def _prepare_for_ingestion(self) -> CancellationToken:
         """Locks the engine for batch processing."""
         if self._concurrent:
             raise EngineBusyError(
@@ -245,6 +260,8 @@ class IzvoriaEngine(IIzvoriaEngine):
                     "Cannot ingest media: a Deep Research Report run is holding the GPU. Stop it first."
                 )
             self._state = EngineState.INGESTING
+            token = CancellationToken()
+            self._ingest_cancel = token
 
         logger.info("Locking Engine for batch ingestion...")
         try:
@@ -254,7 +271,9 @@ class IzvoriaEngine(IIzvoriaEngine):
         except Exception as e:
             with self._state_lock:
                 self._state = EngineState.ONLINE
+                self._ingest_cancel = None
             raise map_engine_error(e, context="VRAM Eviction for Ingestion")
+        return token
 
     def _cleanup_after_ingestion(self) -> None:
         """Unlocks the engine and clears any lingering pipeline artifacts."""
@@ -267,6 +286,7 @@ class IzvoriaEngine(IIzvoriaEngine):
         finally:
             with self._state_lock:
                 self._state = EngineState.ONLINE
+                self._ingest_cancel = None
 
     def _force_aggressive_garbage_collection(self) -> None:
         """Forces the destruction of stale memory objects holding heavy weights."""
@@ -288,72 +308,156 @@ class IzvoriaEngine(IIzvoriaEngine):
     # ==========================================
 
     def ingest_videos(self, target_path: str) -> IngestionReport:
-        self._prepare_for_ingestion()
-        start_time = time.time()
-        errors: Dict[str, str] = {}
-        metrics: Dict[str, int] = {"scanned": 0, "success": 0, "failed": 0, "vectors": 0, "clips": 0}
-
-        try:
-            results = self._media_pipeline.process_directory(target_path, SourceType.VIDEO)
-            self._aggregate_metrics(results, errors, metrics)
-        except Exception as e:
-            raise map_engine_error(e, context=f"Video Ingestion [{target_path}]")
-        finally:
-            self._cleanup_after_ingestion()
-
-        return self._build_report(target_path, metrics, errors, time.time() - start_time)
+        return self.ingest(SourceType.VIDEO, target_path)
 
     def ingest_audios(self, target_path: str) -> IngestionReport:
-        self._prepare_for_ingestion()
-        start_time = time.time()
-        errors: Dict[str, str] = {}
-        metrics: Dict[str, int] = {"scanned": 0, "success": 0, "failed": 0, "vectors": 0, "clips": 0}
-
-        try:
-            results = self._audio_pipeline.process_directory(target_path)
-            self._aggregate_metrics(results, errors, metrics)
-        except Exception as e:
-            raise map_engine_error(e, context=f"Audio Ingestion [{target_path}]")
-        finally:
-            self._cleanup_after_ingestion()
-
-        return self._build_report(target_path, metrics, errors, time.time() - start_time)
+        return self.ingest(SourceType.AUDIO, target_path)
 
     def ingest_documents(self, target_path: str) -> IngestionReport:
-        if self._document_pipeline is None:
-            raise EngineOfflineError("Document ingestion is not wired into this engine instance.")
-        self._prepare_for_ingestion()
-        start_time = time.time()
-        errors: Dict[str, str] = {}
-        metrics: Dict[str, int] = {"scanned": 0, "success": 0, "failed": 0, "vectors": 0, "clips": 0}
-
-        try:
-            results = self._document_pipeline.process_directory(target_path)
-            self._aggregate_metrics(results, errors, metrics)
-        except Exception as e:
-            raise map_engine_error(e, context=f"Document Ingestion [{target_path}]")
-        finally:
-            self._cleanup_after_ingestion()
-
-        return self._build_report(target_path, metrics, errors, time.time() - start_time)
+        return self.ingest(SourceType.DOCUMENT, target_path)
 
     def ingest_images(self, target_path: str) -> IngestionReport:
-        if self._image_pipeline is None:
-            raise EngineOfflineError("Image ingestion is not wired into this engine instance.")
-        self._prepare_for_ingestion()
+        return self.ingest(SourceType.IMAGE, target_path)
+
+    def ingest(self, kind: SourceType, targets: Union[str, Sequence[str]],
+               glossary: Optional[GlossaryChoice] = None) -> IngestionReport:
+        """
+        Ingests one batch of `kind` from a folder, or from any mix of files and folders. Files of other kinds are
+        left out and counted (`skipped_by_kind`). `glossary` picks the batch's glossary (video and audio only);
+        None keeps the configured one.
+
+        The batch can be stopped from another thread with cancel_ingestion(). A stopped batch removes again every
+        source it created that never reached the index (its rows and vault files; sources that existed before the
+        batch are never touched), and returns a report with `cancelled=True`. Because the pipelines run each step
+        across the whole batch, a stop before indexing keeps nothing new from it.
+        """
+        pipeline_call = self._pipeline_for(kind)
+        label = targets if isinstance(targets, str) else "; ".join(str(t) for t in targets)
+        token = self._prepare_for_ingestion()
+        started_at = datetime.now(timezone.utc)
         start_time = time.time()
         errors: Dict[str, str] = {}
         metrics: Dict[str, int] = {"scanned": 0, "success": 0, "failed": 0, "vectors": 0, "clips": 0}
+        results: Dict[PipelinePhase, PhaseBatchResult] = {}
+        removed = 0
 
         try:
-            results = self._image_pipeline.process_directory(target_path)
+            ambient = self._job_manager.cancellation(token) if self._job_manager is not None else nullcontext()
+            try:
+                with ambient, glossary_scope(glossary if kind in (SourceType.VIDEO, SourceType.AUDIO) else None):
+                    results = pipeline_call(targets, token)
+            except IngestionCancelled as stopped:
+                results = stopped.partial_results
+            except Exception as e:
+                if not token.is_cancelled:
+                    raise map_engine_error(e, context=f"{kind.value.title()} Ingestion [{label}]")
+                # Anything a stop made fail on its way out is part of the stop, not an error of its own
+                logger.info(f"Ingestion stopped; {type(e).__name__} raised while winding down: {e}")
             self._aggregate_metrics(results, errors, metrics)
-        except Exception as e:
-            raise map_engine_error(e, context=f"Image Ingestion [{target_path}]")
+            if token.is_cancelled:
+                removed = self._remove_unfinished(started_at)
         finally:
             self._cleanup_after_ingestion()
 
-        return self._build_report(target_path, metrics, errors, time.time() - start_time)
+        report = self._build_report(label, metrics, errors, time.time() - start_time)
+        files_of_kind, skipped = self._kind_counts(results, kind)
+        return report.model_copy(update={
+            "files_of_kind": files_of_kind, "skipped_by_kind": skipped,
+            "cancelled": token.is_cancelled, "removed_unfinished": removed,
+        })
+
+    def cancel_ingestion(self) -> bool:
+        """
+        Asks the running batch to stop at its next checkpoint (the end of the current per-file job). Only sets a
+        flag, so it is safe from any thread, mid-batch. Returns False when no batch is running.
+        """
+        with self._state_lock:
+            token = self._ingest_cancel
+        if token is None:
+            return False
+        token.cancel()
+        logger.info("Ingestion stop requested.")
+        return True
+
+    def delete_source(self, source_id: Union[str, uuid.UUID]) -> SourceRemovalReport:
+        """
+        Removes an ingested file with everything ingestion made from it: transcript, chunks, clips, frames, profile,
+        jobs and its vault files. Refused while a batch is ingesting (it may be using the source) and while the engine
+        is not running. Allowed beside a report run: a report keeps its own copy of the evidence it cites.
+        """
+        if self._source_removal_api is None:
+            raise EngineOfflineError("Source removal is not wired into this engine instance.")
+        with self._state_lock:
+            if self._state in (EngineState.OFFLINE, EngineState.BOOTING, EngineState.ERROR):
+                raise EngineOfflineError("Cannot delete a file: the engine is not running.")
+            if self._state == EngineState.INGESTING:
+                raise EngineBusyError("Cannot delete a file while a batch is being ingested. Try again once it has finished.")
+            self._inflight += 1
+        try:
+            return self._source_removal_api.remove([source_id])
+        except Exception as e:
+            raise map_engine_error(e, context=f"Deleting source [{source_id}]")
+        finally:
+            with self._state_lock:
+                self._inflight -= 1
+
+    def _pipeline_for(self, kind: SourceType):
+        """(targets, cancel token) -> phase results, for the pipeline that ingests `kind`."""
+        if kind == SourceType.VIDEO:
+            return lambda targets, token: self._media_pipeline.process(targets, SourceType.VIDEO, cancel_token=token)
+        if kind == SourceType.AUDIO:
+            return lambda targets, token: self._audio_pipeline.process(targets, cancel_token=token)
+        if kind == SourceType.DOCUMENT:
+            if self._document_pipeline is None:
+                raise EngineOfflineError("Document ingestion is not wired into this engine instance.")
+            return lambda targets, token: self._document_pipeline.process(targets, cancel_token=token)
+        if kind == SourceType.IMAGE:
+            if self._image_pipeline is None:
+                raise EngineOfflineError("Image ingestion is not wired into this engine instance.")
+            return lambda targets, token: self._image_pipeline.process(targets, cancel_token=token)
+        raise ValueError(f"Nothing ingests files of type {kind}.")
+
+    def _remove_unfinished(self, started_at: datetime) -> int:
+        """After a stop: wait out preloads still loading, then remove what the batch left unindexed."""
+        try:
+            self._async_service.wait_for_preloads()
+        except Exception as e:
+            logger.error(f"Waiting for preloads after a stop failed: {e}")
+        if self._source_removal_api is None:
+            logger.warning("A stopped batch's unfinished sources stay: source removal is not wired in.")
+            return 0
+        try:
+            return self._source_removal_api.remove_unfinished(started_at).count
+        except Exception as e:
+            logger.error(f"Removing the stopped batch's unfinished files failed: {e}")
+            return 0
+
+    @staticmethod
+    def _kind_of(path: str) -> str:
+        from app.features.document_conversion.service.conversion_api import DOCUMENT_KINDS
+        suffix = Path(path).suffix.lower()
+        if suffix in VIDEO_EXTENSIONS:
+            return "video"
+        if suffix in AUDIO_EXTENSIONS:
+            return "audio"
+        if suffix in DOCUMENT_KINDS:
+            return "document"
+        if suffix in IMAGE_EXTENSIONS:
+            return "image"
+        return "other"
+
+    @classmethod
+    def _kind_counts(cls, results: Dict[PipelinePhase, PhaseBatchResult], kind: SourceType) -> Tuple[int, Dict[str, int]]:
+        scan = results.get(PipelinePhase.SCAN) if results else None
+        own = kind.value.lower()
+        of_kind, skipped = 0, {}
+        for path in (scan.items if scan else []):
+            found = cls._kind_of(str(path))
+            if found == own:
+                of_kind += 1
+            else:
+                skipped[found] = skipped.get(found, 0) + 1
+        return of_kind, skipped
 
     # ==========================================
     # LIVE INFERENCE DELEGATION

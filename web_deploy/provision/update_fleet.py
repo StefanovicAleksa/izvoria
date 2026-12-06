@@ -53,7 +53,9 @@ STATIC = "web_deploy/gateway/static"
 
 # A change here needs the gateway restarted (the code it runs on the VPS)
 GATEWAY_PATHS = ("web_deploy/gateway/", "web_deploy/common/", "web_deploy/ingest_worker/", "web_deploy/api/config.py",
-                 "web_deploy/backup/", "deploy/gateway/")
+                 "web_deploy/backup/", "deploy/gateway/",
+                 # imported by web_deploy/common/source_removal.py
+                 "app/features/source_removal/utils/removal_sql.py")
 # The Vast states of a box that has, or is getting, its GPU
 ALLOCATED = ("running", "loading", "created")
 SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15",
