@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, runToCompletion } from "../api/client";
+import { api, isCancelled } from "../api/client";
+import { useLiveRun } from "../api/useLiveRun";
 import type { Evidence, ProgressEvent, SearchOutcome, SearchRecordRef } from "../api/types";
 import { ProgressLine } from "../components/Controls";
 import { EvidenceCard, SourcePanel } from "../components/Evidence";
@@ -17,6 +18,8 @@ export function SearchView() {
   const [progress, setProgress] = useState<ProgressEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<Evidence | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const live = useLiveRun();
 
   const refresh = () => api.get<{ searches: SearchRecordRef[] }>("/api/searches").then((r) => setHistory(r.searches));
   useEffect(() => {
@@ -27,16 +30,18 @@ export function SearchView() {
     if (!prompt.trim() || busy) return;
     setBusy(true);
     setError(null);
+    setNote(null);
     setProgress([]);
     setOpen(null);
     try {
       setOutcome(
-        await runToCompletion<SearchOutcome>("/api/search", { prompt, mode, language: answerLanguage, limit: 10 },
-                                             (e) => setProgress((p) => [...p, e])),
+        await live.start<SearchOutcome>("/api/search", { prompt, mode, language: answerLanguage, limit: 10 },
+                                        (e) => setProgress((p) => [...p, e])),
       );
       refresh().catch(() => {});
     } catch (e: any) {
-      setError(e.message);
+      if (isCancelled(e)) setNote(t("Search cancelled."));
+      else setError(e.message);
     } finally {
       setBusy(false);
     }
@@ -83,9 +88,17 @@ export function SearchView() {
               </button>
             ))}
           </div>
+          {busy && (
+            <button type="button" onClick={live.cancel} disabled={live.cancelling} title={t("Stop this search (Esc)")}>
+              {t("Cancel")}
+            </button>
+          )}
           <button className="primary" disabled={busy || !prompt.trim()}>{t("Search")}</button>
         </form>
-        {busy && <ProgressLine events={progress} fallback="Search" />}
+        {busy && (live.cancelling
+          ? <ProgressLine events={[]} fallback="Cancelling… the step in progress finishes first." />
+          : <ProgressLine events={progress} fallback="Search" />)}
+        {note && !busy && <p className="subtle">{note}</p>}
         {error && <p className="banner danger">{error}</p>}
         {outcome && !busy && (
           <div className="results">

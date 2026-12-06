@@ -23,6 +23,7 @@ from izvoria_desktop.exceptions.gateway import (
     EngineCallFailedError,
     InvalidRequestError,
     OutOfMemoryError,
+    RequestCancelledError,
 )
 from izvoria_desktop.utils.i18n import N_, tr
 
@@ -36,6 +37,10 @@ _BY_NAME: Dict[str, Tuple[Type[DesktopError], str]] = {
     "EngineBusyError": (
         ApplianceBusyError,
         N_("The appliance is busy adding material and cannot answer questions until it finishes."),
+    ),
+    "LiveCallCancelled": (
+        RequestCancelledError,
+        N_("Cancelled."),
     ),
     "EngineBootError": (
         ApplianceBootError,

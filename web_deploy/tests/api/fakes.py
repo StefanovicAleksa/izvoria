@@ -28,6 +28,22 @@ def citation(c: NS, number: int) -> NS:
               anchor_kind=c.anchor_kind, page_start=c.page_start, page_end=c.page_end, section_path=c.section_path)
 
 
+class LiveCallCancelled(Exception):
+    """Named like the engine's: the runner maps exceptions by class name, never importing app.*."""
+
+
+class FakeToken:
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+
 class FakeEngine:
     """Records what it was asked, by whom and in which language."""
 
@@ -43,6 +59,10 @@ class FakeEngine:
         self.calls.append((name, args, kwargs, self.host.current_language()))
         if self.gate is not None:
             self.gate.wait(5)
+        # As the engine does: a cancelled live call raises after its step instead of returning
+        token = self.host.current_cancel_token()
+        if token is not None and token.is_cancelled:
+            raise LiveCallCancelled(f"{name} was cancelled.")
 
     def add_chunk(self, c: NS) -> NS:
         self.chunks[c.chunk_id] = c
@@ -226,6 +246,21 @@ class FakeHost(IEngineHost):
             yield code
         finally:
             self._local.language = previous
+
+    def new_cancel_token(self):
+        return FakeToken()
+
+    def current_cancel_token(self):
+        return getattr(self._local, "cancel_token", None)
+
+    @contextlib.contextmanager
+    def cancel_scope(self, token):
+        previous = self.current_cancel_token()
+        self._local.cancel_token = token
+        try:
+            yield
+        finally:
+            self._local.cancel_token = previous
 
     def search_query(self, prompt, limit):
         return NS(prompt=prompt, limit=limit)

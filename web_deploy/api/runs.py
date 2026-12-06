@@ -41,6 +41,9 @@ class Run:
     finished_at: Optional[float] = None
     # Identifies what the run is about (a report id), so the UI can reattach to it after a reload
     subject: Optional[str] = None
+    # A live run's stop signal (chat, search, scoping): the engine's token, set by Runner.submit. None for a
+    # report run, which is cancelled by report id through the engine instead.
+    cancel_token: Any = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _seq: Any = field(default_factory=lambda: itertools.count(1), repr=False)
     _progress_count: int = 0
@@ -60,6 +63,13 @@ class Run:
             if len(self.events) >= MAX_EVENTS_PER_RUN:
                 return
             self.events.append((next(self._seq), event, data))
+
+    def cancel(self) -> bool:
+        """Asks a live run to stop at its next step; whether there was anything to stop."""
+        if self.cancel_token is None or self.done:
+            return False
+        self.cancel_token.cancel()
+        return True
 
     def finish(self, result: dict) -> None:
         self._end("result", result)

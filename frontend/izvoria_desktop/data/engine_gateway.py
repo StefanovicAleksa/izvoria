@@ -261,6 +261,19 @@ class IzvoriaEngineGateway(IEngineGateway):
             logger.error(f"Could not cancel report {report_id}: {exc}")
             return False
 
+    def request_live_cancel(self) -> bool:
+        """
+        Called on the GUI thread, bypassing the worker on purpose -- see IEngineGateway. Never raises, like
+        request_report_cancel.
+        """
+        if self._engine is None:
+            return False
+        try:
+            return bool(self._engine.cancel_live())
+        except Exception as exc:
+            logger.error(f"Could not cancel the request in progress: {exc}")
+            return False
+
     def resume_report(self, report_id: uuid.UUID) -> ReportDocument:
         engine = self._require_engine()
         try:

@@ -4,6 +4,7 @@ import logging
 import traceback
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Iterator, List, Optional
 
 from app.core.jobs.domain.entities import CancellationToken, Job, JobRequest
@@ -19,6 +20,11 @@ PROGRESS_STARTED = "started"
 PROGRESS_COMPLETED = "completed"
 PROGRESS_FAILED = "failed"
 PROGRESS_CANCELLED = "cancelled"
+
+# One request's stop signal (see call_cancellation()). A ContextVar, unlike the batch-wide ambient token: the hosted
+# API runs many users' live calls on one engine at once, and each Cancel must stop only its own. Work a live call
+# hands to another thread carries it with the context (submit_in_context), as the answer language does.
+_call_token: ContextVar[Optional[CancellationToken]] = ContextVar("izvoria_call_cancel_token", default=None)
 
 
 class JobManager:
@@ -53,6 +59,20 @@ class JobManager:
         finally:
             self._ambient_token = previous
 
+    @staticmethod
+    @contextmanager
+    def call_cancellation(token: Optional[CancellationToken]) -> Iterator[None]:
+        """
+        Makes `token` the cancel token of every run_job in this context only (this thread, and work handed on
+        with its context), ahead of the batch-wide ambient one. What lets one live call on a shared engine be
+        stopped without stopping the others.
+        """
+        reset = _call_token.set(token)
+        try:
+            yield
+        finally:
+            _call_token.reset(reset)
+
     def run_job(
             self,
             request: JobRequest,
@@ -71,7 +91,7 @@ class JobManager:
         llama.cpp offers. Granularity is therefore one job -- which for a report is one section.
         """
         if cancel_token is None:
-            cancel_token = self._ambient_token
+            cancel_token = _call_token.get() or self._ambient_token
         if cancel_token is not None and cancel_token.is_cancelled:
             logger.info(f"Skipping {request.job_type.value}: the run was cancelled.")
             self._notify(request, PROGRESS_CANCELLED)

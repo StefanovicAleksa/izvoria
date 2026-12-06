@@ -442,3 +442,87 @@ class TestMainWindowLanguage:
 
         assert stub_gateway.ingested_languages == ["sr"]
         assert booted._language.currentData() == "sr"
+
+
+class TestCancelLiveRequests:
+    """
+    A mistyped question, search or report topic can be cancelled while it runs: Cancel shows only for the view
+    that asked, and the cancelled text comes back to the box to fix instead of an error appearing.
+    """
+
+    @pytest.fixture
+    def slow(self, window, stub_gateway):
+        window.show()
+        window._bridge.boot()
+        pump(600)
+        stub_gateway._latency = 30.0   # only a cancel ends a call within the test
+        return window
+
+    @staticmethod
+    def _wait_until_idle(window, ms: int = 5000) -> None:
+        for _ in range(ms // 50):
+            if not window._bridge.is_busy:
+                return
+            pump(50)
+        pytest.fail("the request did not end")
+
+    def test_a_cancelled_question_goes_back_in_the_box_and_leaves_no_bubble(self, slow):
+        from izvoria_desktop.ui.widgets.message_bubble import MessageRow
+        chat = slow._chat
+        slow._views.setCurrentWidget(chat)
+        chat._input.setPlainText("what did the speker say about refrence levels")
+        chat._on_send()
+        assert chat._cancel.isVisible() and chat._input.toPlainText() == ""
+
+        chat._cancel.click()
+        self._wait_until_idle(slow)
+        pump(100)
+
+        assert chat._input.toPlainText() == "what did the speker say about refrence levels"
+        assert chat._cancel.isVisible() is False
+        assert chat.findChildren(MessageRow) == []
+        assert chat._pending_row is None
+
+    def test_escape_cancels_a_search_and_keeps_the_query(self, slow):
+        search = slow._search
+        slow._views.setCurrentWidget(search)
+        search._input.setText("refrence levels")
+        search._on_search()
+        assert search._cancel.isVisible()
+
+        slow._on_escape()
+        self._wait_until_idle(slow)
+        pump(100)
+
+        assert search._input.text() == "refrence levels"
+        assert search._summary.text() == "Search cancelled."
+        assert search._cancel.isVisible() is False
+
+    def test_a_cancelled_outline_keeps_the_topic(self, slow):
+        report = slow._report
+        slow._views.setCurrentWidget(report)
+        report._topic.setText("refrence levels")
+        report._on_plan()
+        assert report._plan_cancel.isVisible()
+
+        report._plan_cancel.click()
+        self._wait_until_idle(slow)
+        pump(100)
+
+        assert report._topic.text() == "refrence levels"
+        assert report._scoping.isVisible() is False
+        assert "Outline cancelled" in report._failure.text()
+        assert report._plan_cancel.isVisible() is False
+
+    def test_an_answer_hides_cancel_again(self, window):
+        window.show()
+        window._bridge.boot()
+        pump(600)
+        window._chat._input.setPlainText("a question")
+        window._chat._on_send()
+        assert window._chat._cancel.isVisible()
+
+        self._wait_until_idle(window)
+        pump(100)
+
+        assert window._chat._cancel.isVisible() is False

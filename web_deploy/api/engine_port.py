@@ -85,6 +85,17 @@ class IEngineHost(ABC):
     def language_scope(self, code: str) -> AbstractContextManager:
         """Answers in `code` for the current thread's request (app.core.language.language_scope)."""
 
+    # ---------- cancelling one request ----------
+
+    @abstractmethod
+    def new_cancel_token(self) -> Any:
+        """A fresh stop signal for one run: an object with `cancel()`, safe to call from any thread."""
+
+    @abstractmethod
+    def cancel_scope(self, token: Any) -> AbstractContextManager:
+        """Live engine calls inside stop at their next step once `token` is cancelled, raising LiveCallCancelled;
+        other users' calls are untouched (app.engine.service.izvoria_engine.live_cancel_scope)."""
+
     # ---------- engine value objects and helpers ----------
 
     @abstractmethod

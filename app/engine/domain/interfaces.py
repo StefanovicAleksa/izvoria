@@ -191,6 +191,15 @@ class IIzvoriaEngine(ABC):
         pass
 
     @abstractmethod
+    def cancel_live(self) -> bool:
+        """
+        Stops the live call in progress (search, chat, reasoned chat, report scoping), returning whether one was
+        running. Safe from any thread. It stops at its next step; a generation already under way finishes first,
+        its result is dropped, and the call raises LiveCallCancelled. Always False on a concurrent engine.
+        """
+        pass
+
+    @abstractmethod
     def get_report(self, report_id: uuid.UUID, owner_id: Optional[str] = None) -> Optional[Report]:
         """A stored report with its plan, sections and evidence bank (None if not `owner_id`'s). No model, no lock."""
         pass

@@ -182,6 +182,71 @@ class TestChat:
                         "data": {"kind": "busy", "message": "2 research report(s) are already running."}}
 
 
+class TestCancelLiveRuns:
+    """POST /api/runs/{id}/cancel: a user stops their own chat, search or outline, and nobody else's."""
+
+    @staticmethod
+    def _wait_for_call(engine):
+        for _ in range(200):
+            if engine.calls:
+                return
+            time.sleep(0.01)
+        raise AssertionError("the engine was never called")
+
+    @pytest.mark.parametrize("path, body", [
+        ("/api/chat", {"prompt": "mistyped", "language": "en"}),
+        ("/api/search", {"prompt": "mistyped"}),
+        ("/api/reports/plan", {"topic": "mistyped topic", "language": "en"}),
+    ])
+    def test_a_cancelled_run_ends_as_cancelled_not_as_a_failure(self, client, host, path, body):
+        import threading
+        engine = host.engine("legal-demo")
+        engine.gate = threading.Event()
+        run = call(client, ALICE, "POST", path, body).json()["run_id"]
+        self._wait_for_call(engine)
+
+        cancelled = call(client, ALICE, "POST", f"/api/runs/{run}/cancel")
+        engine.gate.set()
+
+        assert cancelled.status_code == 200 and cancelled.json() == {"cancelling": True}
+        last = events(client, ALICE, run)[-1]
+        assert last["event"] == "error" and last["data"]["kind"] == "cancelled"
+
+    def test_another_users_run_cannot_be_cancelled(self, client, host):
+        import threading
+        engine = host.engine("legal-demo")
+        engine.gate = threading.Event()
+        run = call(client, ALICE, "POST", "/api/chat", {"prompt": "q", "language": "en"}).json()["run_id"]
+        self._wait_for_call(engine)
+
+        assert call(client, BOB, "POST", f"/api/runs/{run}/cancel").status_code == 404
+        engine.gate.set()
+        assert events(client, ALICE, run)[-1]["event"] == "result"
+
+    def test_cancelling_one_run_leaves_another_running_beside_it(self, client, host):
+        import threading
+        engine = host.engine("legal-demo")
+        engine.gate = threading.Event()
+        mine = call(client, ALICE, "POST", "/api/chat", {"prompt": "a", "language": "en"}).json()["run_id"]
+        other = call(client, ALICE, "POST", "/api/search", {"prompt": "b"}).json()["run_id"]
+        for _ in range(200):
+            if len(engine.calls) == 2:
+                break
+            time.sleep(0.01)
+
+        call(client, ALICE, "POST", f"/api/runs/{mine}/cancel")
+        engine.gate.set()
+
+        assert events(client, ALICE, mine)[-1]["data"]["kind"] == "cancelled"
+        assert events(client, ALICE, other)[-1]["event"] == "result"
+
+    def test_a_finished_run_has_nothing_to_cancel(self, client):
+        run = call(client, ALICE, "POST", "/api/chat", {"prompt": "q", "language": "en"}).json()["run_id"]
+        events(client, ALICE, run)
+
+        assert call(client, ALICE, "POST", f"/api/runs/{run}/cancel").json() == {"cancelling": False}
+
+
 class TestSearchAndHistory:
     def test_search_is_recorded_for_its_user(self, client, host):
         run = call(client, ALICE, "POST", "/api/search", {"prompt": "notice", "mode": "standard"}).json()["run_id"]

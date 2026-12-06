@@ -42,9 +42,11 @@ class EngineHost(IEngineHost):
     def start(self) -> None:
         from app.core.anchors.utils.formatting import format_location
         from app.core.config import settings
+        from app.core.jobs.domain.entities import CancellationToken
         from app.core.database.service.manager import DatabaseManager
         from app.core.language.service.language_api import get_supported_language_packs, language_scope
         from app.engine.service.bootstrap import IzvoriaBootstrapper
+        from app.engine.service.izvoria_engine import live_cancel_scope
         from app.features.deep_research_report.domain.entities import OutlineSection, SubQuestion
         from app.features.deep_research_report.utils import markdown_renderer
         from app.features.report_export.service.report_export_api import ReportExportAPI
@@ -64,7 +66,8 @@ class EngineHost(IEngineHost):
             format_location=format_location, markdown_renderer=markdown_renderer,
             OutlineSection=OutlineSection, SubQuestion=SubQuestion, language_scope=language_scope,
             ReportExportAPI=ReportExportAPI, normalize_math=normalize_for_display,
-            language_packs=get_supported_language_packs,
+            language_packs=get_supported_language_packs, CancellationToken=CancellationToken,
+            live_cancel_scope=live_cancel_scope,
         )
         if settings.LLM_BACKEND == "llama_server":
             self._wait_for_llama_server(settings.LLM_SERVER_URL)
@@ -200,6 +203,14 @@ class EngineHost(IEngineHost):
 
     def language_scope(self, code: str) -> AbstractContextManager:
         return self._app["language_scope"](code)
+
+    # ---------- cancelling one request ----------
+
+    def new_cancel_token(self) -> Any:
+        return self._app["CancellationToken"]()
+
+    def cancel_scope(self, token: Any) -> AbstractContextManager:
+        return self._app["live_cancel_scope"](token)
 
     # ---------- value objects and helpers ----------
 

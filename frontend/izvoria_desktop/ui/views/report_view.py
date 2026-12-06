@@ -63,6 +63,7 @@ class ReportView(QWidget):
     planRequested = Signal(str, object)      # topic, ReportMode
     reportRequested = Signal(object, object)  # ReportPlanDraft, ReportMode
     cancelRequested = Signal(object)          # report_id
+    planCancelRequested = Signal()            # stop drafting the outline
     savedReportRequested = Signal(object)     # report_id -> load it as it stands
     savedPlanRequested = Signal(object)       # report_id -> back to the approval step
     resumeRequested = Signal(object)          # report_id -> write the sections it left pending
@@ -170,11 +171,19 @@ class ReportView(QWidget):
         controls.addWidget(self._plan_button)
         layout.addLayout(controls)
 
+        scoping_row = QHBoxLayout()
         self._scoping = QLabel()
         self._scoping.setWordWrap(True)
         self._scoping.setProperty("role", "subtle")
         self._scoping.setVisible(False)
-        layout.addWidget(self._scoping)
+        scoping_row.addWidget(self._scoping, stretch=1)
+        self._plan_cancel = QPushButton()
+        tl.text(self._plan_cancel, "Cancel")
+        tl.tooltip(self._plan_cancel, "Stop drafting this outline (Esc). The topic stays in the box to edit.")
+        self._plan_cancel.clicked.connect(self._on_plan_cancel)
+        self._plan_cancel.setVisible(False)
+        scoping_row.addWidget(self._plan_cancel)
+        layout.addLayout(scoping_row)
 
         self._outline = OutlineEditor()
         self._outline.accepted.connect(self._on_start)
@@ -283,6 +292,30 @@ class ReportView(QWidget):
         self._mode.setEnabled(not busy)
         self._outline.set_busy(busy)
         self._resume.setEnabled(not busy)
+
+    def set_cancellable(self, cancellable: bool) -> None:
+        """Shows Cancel while this view's outline is being drafted (the bridge accepted it), hides it after."""
+        self._plan_cancel.setVisible(cancellable)
+        self._plan_cancel.setEnabled(True)
+        tl.text(self._plan_cancel, "Cancel")
+
+    def cancel(self) -> None:
+        """Esc: cancels the outline being drafted. A running report keeps its own Stop button."""
+        if self._plan_cancel.isVisible() and self._plan_cancel.isEnabled():
+            self._on_plan_cancel()
+
+    def show_plan_cancelled(self) -> None:
+        """The outline was stopped before it was proposed; the topic is still in the box to fix and plan again."""
+        self._scoping.setVisible(False)
+        self._show_note(tr("Outline cancelled. Edit the topic and plan again."))
+        self._topic.setFocus()
+        self._topic.selectAll()
+
+    def _on_plan_cancel(self) -> None:
+        self._plan_cancel.setEnabled(False)
+        tl.text(self._plan_cancel, "Cancelling…")
+        tl.text(self._scoping, "Cancelling… the step in progress finishes first.")
+        self.planCancelRequested.emit()
 
     def set_reports(self, reports: List[ReportRef]) -> None:
         self._refs = {ref.report_id: ref for ref in reports}

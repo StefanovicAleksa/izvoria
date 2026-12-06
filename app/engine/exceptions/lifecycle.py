@@ -17,3 +17,10 @@ class EngineBusyError(EngineError):
 class EngineBootError(EngineError):
     """Raised when the bootstrapper fails to initialize the dependencies (e.g., DB down, models missing)."""
     pass
+
+class LiveCallCancelled(EngineError):
+    """
+    A live call (search, chat, reasoned chat, report scoping) was stopped with cancel_live(). Not a failure: the
+    user asked. Nothing it would have written (a search history row, a conversation turn) is recorded.
+    """
+    pass

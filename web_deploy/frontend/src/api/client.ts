@@ -77,11 +77,16 @@ export function followRun<T>(runId: string, handlers: RunHandlers<T>): () => voi
   return close;
 }
 
-/** Starts a run and resolves with its result: the common case of a call that just takes a while. */
-export function runToCompletion<T>(url: string, body: unknown, onProgress?: (e: ProgressEvent) => void): Promise<T> {
+/**
+ * Starts a run and resolves with its result: the common case of a call that just takes a while. `onStarted` gets
+ * the run's id as soon as the API accepted it, which is what cancelRun needs.
+ */
+export function runToCompletion<T>(url: string, body: unknown, onProgress?: (e: ProgressEvent) => void,
+                                   onStarted?: (runId: string) => void): Promise<T> {
   return api.post<{ run_id: string }>(url, body).then(
     ({ run_id }) =>
       new Promise<T>((resolve, reject) => {
+        onStarted?.(run_id);
         followRun<T>(run_id, {
           onProgress,
           onResult: resolve,
@@ -89,6 +94,19 @@ export function runToCompletion<T>(url: string, body: unknown, onProgress?: (e: 
         });
       }),
   );
+}
+
+/**
+ * Asks a live run (chat, search, outline) to stop at its next step. A step already under way finishes first and
+ * its result is thrown away; the run then ends with an error of kind "cancelled" (see isCancelled).
+ */
+export function cancelRun(runId: string): Promise<{ cancelling: boolean }> {
+  return api.post<{ cancelling: boolean }>(`/api/runs/${encodeURIComponent(runId)}/cancel`);
+}
+
+/** A run its own user stopped: not a failure, so a view puts the question back rather than showing an error. */
+export function isCancelled(error: unknown): boolean {
+  return error instanceof ApiError && error.kind === "cancelled";
 }
 
 export function sourceUrl(chunkId: string, variant: string, label: string, location: string): string {

@@ -52,6 +52,7 @@ class ChatView(QWidget):
     newConversationRequested = Signal()
     conversationChosen = Signal(object)                 # session_id
     conversationDeleteRequested = Signal(object)        # session_id
+    cancelRequested = Signal()                          # stop the question in flight
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -62,6 +63,12 @@ class ChatView(QWidget):
         # Reasoned Answer clarification state: the question being refined, and what has been added.
         self._clarifying_question: Optional[str] = None
         self._clarifications: List[str] = []
+
+        # The question in flight, so a cancel can take it back: what was typed, its bubble, and whether it
+        # was a clarification (appended to _clarifications)
+        self._outgoing_text: Optional[str] = None
+        self._outgoing_row: Optional[QWidget] = None
+        self._outgoing_clarifies = False
 
         self._build()
 
@@ -178,6 +185,13 @@ class ChatView(QWidget):
         self._clarification_hint.setProperty("role", "subtle")
         controls.addWidget(self._clarification_hint)
 
+        self._cancel = QPushButton()
+        tl.text(self._cancel, "Cancel")
+        tl.tooltip(self._cancel, "Stop this question and put it back in the box to edit (Esc).")
+        self._cancel.clicked.connect(self._on_cancel)
+        self._cancel.setVisible(False)
+        controls.addWidget(self._cancel)
+
         self._send = QPushButton()
         tl.text(self._send, "Ask")
         self._send.setProperty("role", "primary")
@@ -201,6 +215,41 @@ class ChatView(QWidget):
         self._input.setEnabled(not busy)
         self._new_button.setEnabled(not busy)
         tl.text(self._send, "Working…" if busy else "Ask")
+
+    def set_cancellable(self, cancellable: bool) -> None:
+        """Shows Cancel while this view's question is in flight (the bridge accepted it), hides it after."""
+        self._cancel.setVisible(cancellable)
+        self._cancel.setEnabled(True)
+        tl.text(self._cancel, "Cancel")
+
+    def cancel(self) -> None:
+        """Esc: the same as clicking Cancel, if there is anything to cancel."""
+        if self._cancel.isVisible() and self._cancel.isEnabled():
+            self._on_cancel()
+
+    def show_cancelled(self) -> None:
+        """
+        The question was stopped before it was answered: its bubble goes, and what was typed goes back in the box
+        so a mistyped question can be fixed and sent again. The engine recorded nothing for it.
+        """
+        self._drop_pending()
+        if self._outgoing_row is not None:
+            self._outgoing_row.setParent(None)
+            self._outgoing_row.deleteLater()
+        if self._outgoing_clarifies and self._clarifications:
+            self._clarifications.pop()
+        if self._outgoing_text is not None and not self._input.toPlainText().strip():
+            self._input.setPlainText(self._outgoing_text)
+            cursor = self._input.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            self._input.setTextCursor(cursor)
+        self._forget_outgoing()
+        self._input.setFocus()
+
+    def _forget_outgoing(self) -> None:
+        self._outgoing_text = None
+        self._outgoing_row = None
+        self._outgoing_clarifies = False
 
     def set_conversations(self, conversations: List[ConversationRef]) -> None:
         self._conversations = list(conversations)
@@ -245,8 +294,10 @@ class ChatView(QWidget):
         if session_id == self._session_id:
             self._on_new_conversation()
 
-    def add_message(self, message: ChatMessage) -> None:
+    def add_message(self, message: ChatMessage) -> QWidget:
         self._drop_pending()
+        if message.role is MessageRole.ASSISTANT:
+            self._forget_outgoing()
         row = MessageRow(message)
         row.reviewRequested.connect(self._on_review)
         row.openRequested.connect(self._on_open)
@@ -259,8 +310,10 @@ class ChatView(QWidget):
             # citation with no file on disk is worth opening -- its verbatim excerpt still is.
             if message.evidence:
                 self._source_panel.show_evidence(message.evidence[0])
+        return row
 
     def show_failure(self, message: str) -> None:
+        self._forget_outgoing()
         self._drop_pending()
         self._add_system_note(tl.plain(message), danger=True)   # already in the display language
 
@@ -277,7 +330,8 @@ class ChatView(QWidget):
         mode = ChatMode(self._mode.currentData())
         limit = self._limit.value()
 
-        if self._clarifying_question is not None:
+        clarifies = self._clarifying_question is not None
+        if clarifies:
             # A clarification cannot resume the reasoner mid-loop, so the whole question is
             # re-asked with every clarification appended -- the reasoner starts fresh with the
             # fuller picture, matching run_reasoned_with_clarifications in app/main.py.
@@ -290,9 +344,17 @@ class ChatView(QWidget):
             outgoing = prompt
 
         self._input.clear()
-        self.add_message(ChatMessage(role=MessageRole.USER, text=prompt))
+        row = self.add_message(ChatMessage(role=MessageRole.USER, text=prompt))
+        self._outgoing_text, self._outgoing_row, self._outgoing_clarifies = prompt, row, clarifies
         self._show_pending(mode)
         self.chatRequested.emit(outgoing, self._session_id, mode, limit)
+
+    def _on_cancel(self) -> None:
+        self._cancel.setEnabled(False)
+        tl.text(self._cancel, "Cancelling…")
+        if self._pending_row is not None:
+            tl.text(self._pending_row, "Cancelling… the step in progress finishes first.")
+        self.cancelRequested.emit()
 
     def _on_new_conversation(self) -> None:
         self._session_id = uuid.uuid4()

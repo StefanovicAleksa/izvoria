@@ -10,6 +10,7 @@ from izvoria_desktop.exceptions.gateway import (
     EngineCallFailedError,
     InvalidRequestError,
     OutOfMemoryError,
+    RequestCancelledError,
 )
 from izvoria_desktop.utils.error_mapper import file_label, file_problem, map_engine_error
 
@@ -25,6 +26,10 @@ class EngineOfflineError(EngineError):
 
 
 class EngineBusyError(EngineError):
+    pass
+
+
+class LiveCallCancelled(EngineError):
     pass
 
 
@@ -67,6 +72,7 @@ class TestMapEngineError:
             (EngineOfflineError("x"), ApplianceOfflineError),
             (EngineBusyError("x"), ApplianceBusyError),
             (EngineBootError("x"), ApplianceBootError),
+            (LiveCallCancelled("x"), RequestCancelledError),
             (OutOfVramError("x"), OutOfMemoryError),
             (GenerationOOMError("x"), OutOfMemoryError),
             (CudaCrashError("x"), EngineCallFailedError),

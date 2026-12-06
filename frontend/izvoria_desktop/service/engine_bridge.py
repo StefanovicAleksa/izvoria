@@ -15,18 +15,22 @@ import logging
 import uuid
 from typing import Dict, FrozenSet, List, Optional
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 
 from izvoria_desktop.domain.entities import (
     GlossaryOption, IngestBatchSpec, LanguageOption, QueuedBatch, StatusSnapshot,
 )
 from izvoria_desktop.domain.enums import ApplianceStatus, BatchStatus, ChatMode, IngestMode, SearchMode
 from izvoria_desktop.domain.interfaces import IEngineGateway, IYouTubeLinks
+from izvoria_desktop.exceptions.gateway import RequestCancelledError
 from izvoria_desktop.service.engine_worker import EngineWorker
 from izvoria_desktop.service.history_reader import HistoryReader
 from izvoria_desktop.service.ingest_queue import IngestQueue
 from izvoria_desktop.service.link_checker import LinkChecker
 from izvoria_desktop.utils.i18n import N_, tr
+
+# The requests request_live_cancel can stop: everything that runs as an engine live call
+_LIVE_KINDS = ("chat", "search", "report_plan")
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +75,7 @@ class EngineBridge(QObject):
     languageChanged = Signal(str)                 # the active language, whenever it changes
     progressTicked = Signal(object)
     failed = Signal(int, str)
+    cancelled = Signal(int)                       # rid: a chat, search or outline stopped by request_live_cancel
     busyChanged = Signal(bool)
     statusChanged = Signal(object)
 
@@ -110,6 +115,12 @@ class EngineBridge(QObject):
         self._gateway = gateway
         self._ids = itertools.count(1)
         self._pending: Dict[int, str] = {}
+        # A cancel pressed before the engine started the call finds nothing to stop; it is asked again until the
+        # engine takes it or the request ends (see request_live_cancel)
+        self._cancel_wanted: Optional[int] = None
+        self._cancel_retry = QTimer(self)
+        self._cancel_retry.setInterval(100)
+        self._cancel_retry.timeout.connect(self._retry_live_cancel)
         self._status = ApplianceStatus.OFFLINE
         self._stopped = False
         # Configuration reads, not engine calls: safe on the GUI thread, and needed before boot to fill the
@@ -542,6 +553,34 @@ class EngineBridge(QObject):
         """
         return self._gateway.request_report_cancel(report_id)
 
+    def live_request(self) -> Optional[int]:
+        """The chat, search or report outline in flight, if any: what request_live_cancel would stop."""
+        return next((rid for rid, kind in self._pending.items() if kind in _LIVE_KINDS), None)
+
+    def request_live_cancel(self) -> bool:
+        """
+        Stops the chat, search or report outline in flight, returning whether there was one. Like
+        request_report_cancel, it calls the gateway DIRECTLY from the GUI thread: the worker is busy with the very
+        call this stops. The request then ends with `cancelled`, not `failed`, once the engine reaches its next
+        step. Pressed in the moment between sending the request and the engine starting it, the engine has
+        nothing to stop yet, so it is asked again every 100 ms until it takes the cancel or the request ends.
+        """
+        request_id = self.live_request()
+        if request_id is None:
+            return False
+        self._cancel_wanted = request_id
+        self._set_status(self._status, N_("Cancelling…"))
+        if not self._gateway.request_live_cancel():
+            self._cancel_retry.start()
+        return True
+
+    def _retry_live_cancel(self) -> None:
+        if self._cancel_wanted is None or self._cancel_wanted not in self._pending:
+            self._cancel_wanted = None
+            self._cancel_retry.stop()
+        elif self._gateway.request_live_cancel():
+            self._cancel_retry.stop()
+
     @property
     def is_researching(self) -> bool:
         return "report" in self._pending.values()
@@ -621,6 +660,15 @@ class EngineBridge(QObject):
         self._settle(request_id, self.sourceDeleted, source_id)
 
     def _on_failed(self, request_id: int, message: str, error) -> None:
+        if isinstance(error, RequestCancelledError):
+            # Asked for, not failed: the view puts the request back to edit rather than showing an error
+            self._pending.pop(request_id, None)
+            if not self._pending:
+                self.busyChanged.emit(False)
+                self._set_status(ApplianceStatus.READY, N_("Cancelled"))
+            self.cancelled.emit(request_id)
+            self._dispatch_next()
+            return
         was_boot = self._status is ApplianceStatus.BOOTING
         self._pending.pop(request_id, None)
         batch_id = self._batch_for_request.pop(request_id, None)

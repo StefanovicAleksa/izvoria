@@ -55,7 +55,7 @@ from izvoria_desktop.domain.enums import (
     TurnOutcome,
 )
 from izvoria_desktop.domain.interfaces import IEngineGateway, IYouTubeLinks
-from izvoria_desktop.exceptions.gateway import EngineCallFailedError, InvalidRequestError
+from izvoria_desktop.exceptions.gateway import EngineCallFailedError, InvalidRequestError, RequestCancelledError
 
 _LOREM = (
     "SPEAKER_01: The retention schedule was circulated on the fourteenth, and both parties "
@@ -105,6 +105,9 @@ class StubEngineGateway(IEngineGateway):
         self._chunks = {}
         self._report_counter = itertools.count(1)
         self._cancel_requested = False
+        # The running live call's stop signal, as the engine keeps one: None between calls, so a cancel that
+        # arrives before a call starts finds nothing (request_live_cancel returns False), exactly like the engine
+        self._live_cancel: Optional[threading.Event] = None
         self._last_report: Optional[ReportDocument] = None
         self._report_id: Optional[uuid.UUID] = None
         self._language = "en"
@@ -163,10 +166,29 @@ class StubEngineGateway(IEngineGateway):
             self._remember_turn(session_id, prompt, message)
         return message
 
+    def _live_wait(self, seconds: float) -> None:
+        """The stand-in for a live call's work: returns after `seconds`, or raises as soon as it is cancelled."""
+        event = threading.Event()
+        self._live_cancel = event
+        try:
+            if seconds <= 0:
+                time.sleep(0)   # yields the GIL, as the plain sleep this replaced did; zero-latency tests rely on it
+            if event.wait(seconds) if seconds > 0 else event.is_set():
+                raise RequestCancelledError("Cancelled.")
+        finally:
+            self._live_cancel = None
+
+    def request_live_cancel(self) -> bool:
+        event = self._live_cancel
+        if event is None:
+            return False
+        event.set()
+        return True
+
     def _answer(self, prompt: str, mode: ChatMode, limit: int) -> ChatMessage:
         if not prompt.strip():
             raise InvalidRequestError("A question cannot be empty.")
-        time.sleep(self._latency)
+        self._live_wait(self._latency)
         turn = next(self._turn_counter)
 
         # Cycle the branches so every render path gets exercised while clicking around.
@@ -208,7 +230,7 @@ class StubEngineGateway(IEngineGateway):
     def search(self, prompt: str, mode: SearchMode, limit: int) -> SearchOutcome:
         if not prompt.strip():
             raise InvalidRequestError("A search query cannot be empty.")
-        time.sleep(self._latency * 0.5)
+        self._live_wait(self._latency * 0.5)
         hits = []
         for rank in range(1, min(limit, 5) + 1):
             chunk_id = uuid.uuid4()
@@ -389,7 +411,7 @@ class StubEngineGateway(IEngineGateway):
     # ==========================================
 
     def propose_report_plan(self, topic: str, mode: ReportMode) -> ReportPlanDraft:
-        time.sleep(self._latency)
+        self._live_wait(self._latency)
         if "fail" in topic.lower():
             raise EngineCallFailedError("Stub failure, on request.")
 
