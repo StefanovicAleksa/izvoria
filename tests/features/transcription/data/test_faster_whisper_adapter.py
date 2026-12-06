@@ -120,22 +120,57 @@ class TestFasterWhisperAdapter:
 
     @patch(f"{ADAPTER}.torchaudio")
     def test_detect_language_judges_only_speech_up_to_thirty_seconds(self, mock_torchaudio, manifest):
-        """Silence between VAD segments is left out, and Whisper sees at most one 30 s window of speech."""
+        """Silence between VAD segments is left out; less than 30 s of speech is judged as one window."""
         audio = torch.arange(16000 * 60, dtype=torch.float32).unsqueeze(0)
         mock_torchaudio.load.return_value = (audio, 16000)
         whisper = MagicMock()
-        whisper.detect_language.return_value = ("sr", 0.91, [("sr", 0.91)])
+        whisper.detect_language.return_value = ("sr", 0.91, [("sr", 0.91), ("hr", 0.05)])
 
         detection = FasterWhisperAdapter().detect_language(
-            LoadedModel(manifest=manifest, model_instance=whisper), "/mock/path.wav", _vad((1.0, 2.0), (10.0, 50.0))
+            LoadedModel(manifest=manifest, model_instance=whisper), "/mock/path.wav", _vad((1.0, 2.0), (10.0, 30.0))
         )
 
         assert detection == ("sr", 0.91)
+        whisper.detect_language.assert_called_once()
         kwargs = whisper.detect_language.call_args.kwargs
         assert kwargs["language_detection_segments"] == 1
-        assert len(kwargs["audio"]) == 16000 * 30
+        assert len(kwargs["audio"]) == 16000 * 21
         assert kwargs["audio"][0] == 16000.0             # starts at the first speech, not at 0 s
         assert kwargs["audio"][16000] == 16000.0 * 10    # the 8 s of silence after it is skipped
+
+    @patch(f"{ADAPTER}.torchaudio")
+    def test_detect_language_averages_windows_spread_over_the_file(self, mock_torchaudio, manifest):
+        """A shaky guess on the opening minute (room chatter) is outvoted by the rest of the file."""
+        mock_torchaudio.load.return_value = (torch.arange(16000 * 400, dtype=torch.float32).unsqueeze(0), 16000)
+        whisper = MagicMock()
+        whisper.detect_language.side_effect = [
+            ("cy", 0.51, [("cy", 0.51), ("en", 0.40)]),
+            ("en", 0.97, [("en", 0.97), ("cy", 0.01)]),
+            ("en", 0.95, [("en", 0.95), ("cy", 0.02)]),
+        ]
+
+        language, probability = FasterWhisperAdapter().detect_language(
+            LoadedModel(manifest=manifest, model_instance=whisper), "/mock/path.wav", _vad((0.0, 100.0), (200.0, 400.0))
+        )
+
+        assert language == "en"
+        assert probability == pytest.approx((0.40 + 0.97 + 0.95) / 3)
+        starts = [call.kwargs["audio"][0] for call in whisper.detect_language.call_args_list]
+        assert starts == [0.0, 16000.0 * 235, 16000.0 * 370]   # start, middle and end of the 300 s of speech
+        assert all(len(call.kwargs["audio"]) == 16000 * 30 for call in whisper.detect_language.call_args_list)
+
+    @patch(f"{ADAPTER}.torchaudio")
+    def test_detect_language_keeps_a_confidently_foreign_file_foreign(self, mock_torchaudio, manifest):
+        mock_torchaudio.load.return_value = (torch.zeros(1, 16000 * 200), 16000)
+        whisper = MagicMock()
+        whisper.detect_language.return_value = ("de", 0.93, [("de", 0.93), ("en", 0.03)])
+
+        language, probability = FasterWhisperAdapter().detect_language(
+            LoadedModel(manifest=manifest, model_instance=whisper), "/mock/path.wav", _vad((0.0, 200.0))
+        )
+
+        assert (language, round(probability, 2)) == ("de", 0.93)
+        assert whisper.detect_language.call_count == 3
 
     @patch(f"{ADAPTER}.torchaudio")
     def test_detect_language_without_speech_returns_none(self, mock_torchaudio, manifest):
