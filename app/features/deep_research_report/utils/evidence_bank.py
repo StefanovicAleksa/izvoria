@@ -15,7 +15,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from app.core.anchors.domain.enums import AnchorKind
 from app.core.anchors.utils.formatting import format_location
 from app.core.language.domain.entities import DocumentRules
-from app.features.deep_research_report.domain.entities import EvidenceEntry
+from app.features.deep_research_report.domain.entities import EvidenceEntry, OutlineSection, ResearchPlan
 from app.features.deep_research_report.domain.enums import EvidenceOrigin
 from app.features.qa_generation.utils.context_packer import (
     chunk_source_text, header_tokens, order_for_reading,
@@ -83,6 +83,27 @@ def _rank_key(chunk: RetrievedChunk) -> Tuple[int, float]:
     return (0, chunk.relevance_score)
 
 
+def assign_by_provenance(plan: ResearchPlan, evidence: List[EvidenceEntry]) -> List[OutlineSection]:
+    """
+    Each section's evidence = the excerpts its own sub-questions found, for when the outline pass gave no usable
+    reply. Deterministic and grounded in the search itself: an excerpt goes to the section whose question
+    surfaced it (`found_by`), so a section ends up empty -- "not covered" -- only when its own searches found
+    nothing. Sweep and neighbour hits were found by no question and stay unassigned, as the outline pass is
+    free to leave an excerpt unassigned too. Without this a single cut-off reply left every section empty and
+    the report said the corpus had nothing, about material it had just gathered.
+    """
+    section_of = {question.text: question.section_key for question in plan.sub_questions}
+    numbers: Dict[str, List[int]] = {section.key: [] for section in plan.sections}
+    for entry in evidence:
+        key = section_of.get(entry.found_by) if entry.found_by is not None else None
+        if key in numbers:
+            numbers[key].append(entry.doc_number)
+    return [
+        section.model_copy(update={"evidence_doc_numbers": sorted(numbers[section.key])})
+        for section in plan.sections
+    ]
+
+
 def number_bank(
         hits: List[Tuple[RetrievedChunk, EvidenceOrigin, Optional[str]]],
         source_names: Dict[uuid.UUID, str],
@@ -137,14 +158,64 @@ def build_bank_index(entries: List[EvidenceEntry]) -> str:
     reads full transcripts, only this index, so even a 200-entry bank costs ~12K tokens and leaves the
     128K window free for the section writes that follow on the same loaded model.
     """
-    lines = []
-    for entry in entries:
-        location = entry_location(entry)
-        if entry.anchor_kind is AnchorKind.TIME:
-            speakers = ", ".join(entry.speaker_labels) if entry.speaker_labels else "unlabelled"
-            location = f"{location}, {speakers}"
-        lines.append(f"[Doc {entry.doc_number}] {entry.source_name} ({location}): {entry.digest}")
-    return "\n".join(lines)
+    return "\n".join(bank_index_line(entry) for entry in entries)
+
+
+def bank_index_line(entry: EvidenceEntry) -> str:
+    location = entry_location(entry)
+    if entry.anchor_kind is AnchorKind.TIME:
+        speakers = ", ".join(entry.speaker_labels) if entry.speaker_labels else "unlabelled"
+        location = f"{location}, {speakers}"
+    return f"[Doc {entry.doc_number}] {entry.source_name} ({location}): {entry.digest}"
+
+
+def _index_priority(entry: EvidenceEntry) -> Tuple[int, float]:
+    """What the planner sees first when not everything fits: what a question found, best rerank first; then
+    neighbours of those; then sweep hits, which no question asked for."""
+    rank = {EvidenceOrigin.FAN_OUT: 0, EvidenceOrigin.NEIGHBOR: 1, EvidenceOrigin.SWEEP: 2}.get(entry.origin, 3)
+    score = entry.rerank_score if entry.rerank_score is not None else float("-inf")
+    return rank, -score
+
+
+def fit_bank_index(
+        entries: List[EvidenceEntry],
+        budget_tokens: int,
+        count_tokens: Callable[[str], int],
+) -> Tuple[str, int]:
+    """
+    The bank index cut to `budget_tokens`, and how many entries it left out.
+
+    The settings keep a bank well inside the window (see worst_case_bank_size), so this is the guard for a
+    setting raised later, not the normal path. Left-out entries stay in the bank; the planner just cannot
+    assign them, exactly as it may leave any entry unassigned. Kept entries stay in reading order.
+    """
+    lines = {entry.doc_number: bank_index_line(entry) for entry in entries}
+    costs = {number: count_tokens(line) + 1 for number, line in lines.items()}   # +1: the newline
+    if sum(costs.values()) <= budget_tokens:
+        return "\n".join(lines[entry.doc_number] for entry in entries), 0
+
+    kept, spent = set(), 0
+    for entry in sorted(entries, key=_index_priority):
+        cost = costs[entry.doc_number]
+        if spent + cost <= budget_tokens:
+            kept.add(entry.doc_number)
+            spent += cost
+    shown = [lines[entry.doc_number] for entry in entries if entry.doc_number in kept]
+    return "\n".join(shown), len(entries) - len(kept)
+
+
+def worst_case_bank_size(settings) -> int:
+    """
+    The most entries a report's evidence bank can hold under `settings`: what every prompt that reads the bank
+    has to fit. Round 1 runs every sub-question plus the per-source sweep; each further round of an exhaustive
+    run runs at most REPORT_FOLLOWUP_QUERIES_PER_ROUND follow-ups; every bank build adds neighbours (one each
+    side) around the top RAG_NEIGHBOR_EXPANSION_TOP_K hits.
+    """
+    neighbours = 2 * settings.RAG_NEIGHBOR_EXPANSION_TOP_K
+    first = (settings.REPORT_MAX_SUB_QUESTIONS * settings.REPORT_RERANK_TOP_N
+             + settings.REPORT_SWEEP_MAX_SOURCES * settings.REPORT_SWEEP_PER_SOURCE + neighbours)
+    later = settings.REPORT_FOLLOWUP_QUERIES_PER_ROUND * settings.REPORT_RERANK_TOP_N + neighbours
+    return first + (settings.REPORT_MAX_GATHER_ROUNDS - 1) * later
 
 
 def entry_location(entry: EvidenceEntry, rules: Optional[DocumentRules] = None) -> str:

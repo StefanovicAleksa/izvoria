@@ -397,9 +397,20 @@ class Settings(BaseSettings):
     REPORT_AUTHORING_MODEL_PATH: str = "models/Qwen3.5-9B-Q4_K_M.gguf"
     REPORT_AUTHORING_VRAM_REQUIREMENT_MB: float = 10000.0
     REPORT_AUTHORING_N_CTX: int = 131072
-    # A report section is longer than a chat answer, so it does not reuse QA_GENERATION_MAX_ANSWER_TOKENS.
+    # A report section is longer than a chat answer, so it does not reuse QA_GENERATION_MAX_ANSWER_TOKENS. A section
+    # (or summary) cut off at this is written again with twice the room, then trimmed to its last complete sentence.
     REPORT_SECTION_MAX_TOKENS: int = 1600
-    REPORT_PLAN_MAX_TOKENS: int = 1500
+    # Scoping's JSON (title, scope note, up to REPORT_MAX_SECTIONS briefs, REPORT_MAX_SUB_QUESTIONS questions). 1500
+    # was within a few hundred tokens of a long topic's full plan. A cut-off reply is retried once at twice this,
+    # then its complete part is kept (utils/truncation.py).
+    REPORT_PLAN_MAX_TOKENS: int = 4096
+    # Scoping lists the indexed sources by name; past this many it lists these and counts the rest, so a large
+    # library cannot push the prompt past the window.
+    REPORT_SCOPE_MAX_LISTED_SOURCES: int = 200
+    # The outline pass lists document numbers per section, so its reply grows with the evidence bank: an
+    # exhaustive run's ~200-entry bank over 6 sections overran 1500 tokens, the JSON was cut off mid-list, and
+    # every section came back empty. A cap, not a cost: generation stops at the closing brace.
+    REPORT_OUTLINE_MAX_TOKENS: int = 6144
     # Evidence shown to the writer for ONE section. Deliberately far below n_ctx: prefill is the cost driver on
     # a 3060, and a section that takes the whole window would make an 8-section report unusable.
     REPORT_SECTION_EVIDENCE_TOKENS: int = 8000

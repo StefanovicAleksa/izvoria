@@ -23,6 +23,7 @@ def adapter():
     adapter = MagicMock()
     adapter.count_tokens.side_effect = lambda _model, text: max(1, len(text) // 4)
     adapter.get_section_token_budget.return_value = 8000
+    adapter.get_outline_index_budget.return_value = 100_000
     return adapter
 
 
@@ -162,6 +163,70 @@ class TestOptimizeOutline:
         # The case that most needs a second round is the one the model is never asked about, so the
         # fallback has to supply the query or an exhaustive run would stop after round one.
         assert [f.section_key for f in assignment.follow_ups] == ["s1"]
+
+    def test_an_unusable_reply_assigns_each_excerpt_to_the_section_whose_question_found_it(
+            self, api, adapter, repository, orchestrator
+    ):
+        """
+        A cut-off JSON reply used to leave every section empty, and the report then said the corpus had nothing
+        about material it had just gathered. The search's own assignment survives the model's failure.
+        """
+        from app.features.deep_research_report.domain.entities import SubQuestion
+        from app.features.deep_research_report.domain.enums import EvidenceOrigin
+        from app.features.deep_research_report.exceptions.pipeline import JSONPlanParseError
+        plan = ResearchPlan(
+            report_id=uuid.uuid4(), topic="t",
+            sections=[OutlineSection(key="s1", title="Prep", order_index=0),
+                      OutlineSection(key="s2", title="Positioning", order_index=1),
+                      OutlineSection(key="s3", title="Weekly levels", order_index=2)],
+            sub_questions=[SubQuestion(text="how is the day prepared", section_key="s1"),
+                           SubQuestion(text="who is trapped at the level", section_key="s2"),
+                           SubQuestion(text="weekly reference levels", section_key="s3")],
+        )
+        evidence = [
+            _evidence(_chunk(), 1).model_copy(update={"found_by": "how is the day prepared"}),
+            _evidence(_chunk(), 2).model_copy(update={"found_by": "who is trapped at the level"}),
+            _evidence(_chunk(), 3).model_copy(update={"found_by": "how is the day prepared"}),
+            _evidence(_chunk(), 4).model_copy(update={"found_by": None, "origin": EvidenceOrigin.SWEEP}),
+        ]
+        adapter.optimize_outline.side_effect = JSONPlanParseError("Report model's JSON reply was cut off")
+
+        assignment = api.optimize_outline(plan, evidence, release_after=True)
+
+        assert [(s.key, s.evidence_doc_numbers) for s in assignment.sections] == [
+            ("s1", [1, 3]), ("s2", [2]), ("s3", []),
+        ]
+        repository.save_section_assignments.assert_called_once_with(plan.report_id, assignment.sections)
+        # Only the section whose own search found nothing is a gap, and it still gets a follow-up
+        assert [f.section_key for f in assignment.follow_ups] == ["s3"]
+        orchestrator.release_model.assert_called_once()
+
+    def test_an_index_too_big_for_the_window_is_cut_to_the_budget_before_the_call(self, api, adapter):
+        """The outline call can never overflow the window: the API cuts the index to the adapter's budget."""
+        from app.features.deep_research_report.domain.enums import EvidenceOrigin
+        plan = ResearchPlan(report_id=uuid.uuid4(), topic="t",
+                            sections=[OutlineSection(key="s1", title="A", order_index=0)])
+        evidence = [_evidence(_chunk(), n).model_copy(update={"origin": EvidenceOrigin.SWEEP}) for n in (1, 2, 3)]
+        evidence[1] = evidence[1].model_copy(update={"origin": EvidenceOrigin.FAN_OUT, "rerank_score": 0.8})
+        # The fixture counts a quarter-token per character; one index line is ~20 tokens
+        adapter.get_outline_index_budget.return_value = 25
+        adapter.optimize_outline.return_value = OutlineAssignment(sections=plan.sections)
+
+        api.optimize_outline(plan, evidence)
+
+        shown = adapter.optimize_outline.call_args.args[2]
+        assert shown.startswith("[Doc 2]") and "[Doc 1]" not in shown and "[Doc 3]" not in shown
+
+    def test_a_model_failure_is_not_papered_over(self, api, adapter):
+        """Only an unusable reply falls back; the model failing to run at all still fails the pass."""
+        plan = ResearchPlan(report_id=uuid.uuid4(), topic="t",
+                            sections=[OutlineSection(key="s1", title="A", order_index=0)])
+        adapter.optimize_outline.side_effect = RuntimeError("CUDA error: an illegal memory access")
+
+        with pytest.raises(Exception) as raised:
+            api.optimize_outline(plan, [_evidence(_chunk())])
+
+        assert "illegal memory access" in str(raised.value)
 
     def test_hallucinated_doc_numbers_are_filtered_against_the_bank(self, api, adapter, repository):
         """A number that is not in the bank would become a citation pointing at nothing."""
