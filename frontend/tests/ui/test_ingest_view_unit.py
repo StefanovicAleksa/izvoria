@@ -31,7 +31,7 @@ def view(qt_app):
 class TestFileLanguage:
     def _request(self, view):
         requests = []
-        view.ingestRequested.connect(lambda *args: requests.append(args))
+        view.ingestRequested.connect(lambda spec: requests.append((spec.targets[0], spec.mode, spec.language)))
         view._path.setText("/media/batch")
         view._on_start()
         return requests
@@ -47,6 +47,7 @@ class TestFileLanguage:
 
     def test_defaults_to_the_active_language_and_follows_a_switch(self, view):
         assert self._request(view)[0][2] == "en"
+        view.batch_accepted()
 
         view.select_language("sr")
 
@@ -56,7 +57,7 @@ class TestFileLanguage:
         assert [view._language.itemText(i) for i in range(view._language.count())] == [
             "English", "Srpski"]
 
-    def test_the_picker_is_locked_while_busy(self, view):
+    def test_the_language_picker_is_locked_while_busy(self, view):
         view.set_busy(True)
         assert not view._language.isEnabled()
         view.set_busy(False)
@@ -195,3 +196,67 @@ class TestYouTubeLinks:
 
         assert view._fraction("downloading") == 0.5
         assert not view._files   # a download is not a file of the batch yet
+
+
+class TestTargetsGlossaryAndQueue:
+    def _specs(self, view):
+        specs = []
+        view.ingestRequested.connect(specs.append)
+        return specs
+
+    def test_files_and_folders_go_out_as_one_batch_once_each(self, view, tmp_path):
+        specs = self._specs(view)
+        clip = tmp_path / "a.mp4"
+        clip.write_bytes(b"")
+        view.add_targets([str(tmp_path), str(clip), str(clip)])
+
+        view._on_start()
+
+        [spec] = specs
+        assert spec.targets == (str(tmp_path), str(clip))
+
+    def test_nothing_listed_sends_nothing(self, view):
+        specs = self._specs(view)
+        view._on_start()
+        assert specs == []
+
+    def test_a_picked_file_of_another_kind_is_flagged(self, view, tmp_path):
+        view.set_accepted_suffixes({IngestMode.VIDEO: frozenset({".mp4"})})
+        view.add_targets([str(tmp_path / "notes.pdf")])
+        assert "not of this kind" in view._targets_note.text()
+
+    def test_the_glossary_goes_with_video_and_audio_only(self, view):
+        from izvoria_desktop.domain.entities import GlossaryOption
+        view.set_glossaries("en", [GlossaryOption("builtin:general", "General", "GENERAL"),
+                                   GlossaryOption("builtin:prop_trading_macro", "Prop Trading Macro",
+                                                  "PROP_TRADING_MACRO")], "builtin:prop_trading_macro")
+        specs = self._specs(view)
+        view.add_targets(["/media/a"])
+        view._on_start()
+        view.batch_accepted()
+        view._mode.setCurrentIndex(view._mode.findData(IngestMode.DOCUMENT))
+        view.add_targets(["/media/b"])
+        view._on_start()
+
+        assert [s.glossary_key for s in specs] == ["builtin:prop_trading_macro", None]
+        assert view._glossary.isHidden()
+
+    def test_the_queue_offers_cancel_stop_and_clear_by_state(self, view):
+        from izvoria_desktop.domain.entities import IngestBatchSpec, QueuedBatch
+        from izvoria_desktop.domain.enums import BatchStatus
+        from PySide6.QtWidgets import QPushButton
+        spec = IngestBatchSpec(targets=("/m",), mode=IngestMode.VIDEO, language="en", label="/m")
+        view.set_queue([QueuedBatch(1, spec, BatchStatus.DONE, summary=IngestionSummary(target_path="/m")),
+                        QueuedBatch(2, spec, BatchStatus.RUNNING),
+                        QueuedBatch(3, spec, BatchStatus.WAITING, position=1)])
+        buttons = [b.text() for b in view._queue.findChildren(QPushButton)]
+        assert sorted(buttons) == sorted(["✕", "Stop", "Cancel"])
+
+    def test_a_stopped_batch_says_what_was_removed(self, view):
+        view.start_run(mode=IngestMode.VIDEO)
+        view.show_summary(IngestionSummary(target_path="/m", scanned=5, files_of_kind=3, stopped=True, removed=3,
+                                           skipped_by_kind=(("document", 2),)))
+        assert view._phase_label.text() == "Stopped"
+        assert view._report._values["scanned"].text() == "3"
+        assert "3 files that had not been indexed" in view._report._notes.text()
+        assert "2 documents" in view._report._notes.text()

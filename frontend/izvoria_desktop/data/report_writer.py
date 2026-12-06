@@ -43,6 +43,32 @@ def default_filename(report: ReportDocument) -> str:
     return f"{slug or 'research-report'}.md"
 
 
+def default_pdf_path(report: ReportDocument) -> str:
+    return str(Path(default_save_path(report)).with_suffix(".pdf"))
+
+
+def save_pdf(data: bytes, destination: str) -> Optional[str]:
+    """Writes a typeset report atomically; None on success, else a sentence explaining the failure."""
+    target = Path(destination)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle, temp_path = tempfile.mkstemp(dir=str(target.parent), prefix=".report-", suffix=".tmp")
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, target)
+        except BaseException:
+            Path(temp_path).unlink(missing_ok=True)
+            raise
+        logger.info(f"Saved a report PDF to {target}")
+        return None
+    except OSError as exc:
+        logger.error(f"Could not save a report PDF to {target}: {exc}")
+        return tr("Could not write that file: {reason}", reason=exc.strerror or exc)
+
+
 def save_markdown(report: ReportDocument, destination: str) -> Optional[str]:
     """
     Writes the report to `destination`, returning None on success or a sentence explaining the failure.

@@ -82,3 +82,23 @@ class TestRun:
         with patch("izvoria_desktop.ui.theme.use") as use:
             desktop_app.run(["onyx"], mode="dark")
         use.assert_called_once_with("dark")
+
+
+class TestEnqueueArgument:
+    def test_kind_language_and_a_path_with_spaces_and_colons(self):
+        from izvoria_desktop.domain.enums import IngestMode
+        from izvoria_desktop.service.desktop_app import parse_enqueue
+        spec = parse_enqueue("video:en:/data/Axia Futures - Trading Decoded (1-week)/")
+        assert (spec.mode, spec.language, spec.targets) == (
+            IngestMode.VIDEO, "en", ("/data/Axia Futures - Trading Decoded (1-week)/",))
+
+    def test_the_language_defaults_to_english(self):
+        from izvoria_desktop.service.desktop_app import parse_enqueue
+        spec = parse_enqueue("document:/data/a:b")
+        assert (spec.language, spec.targets) == ("en", ("/data/a:b",))
+
+    def test_an_unknown_kind_is_refused(self):
+        import pytest
+        from izvoria_desktop.service.desktop_app import parse_enqueue
+        with pytest.raises(ValueError):
+            parse_enqueue("movie:/data")

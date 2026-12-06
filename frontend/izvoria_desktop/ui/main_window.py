@@ -35,18 +35,21 @@ from PySide6.QtWidgets import (
 
 from izvoria_desktop.domain.entities import (
     ChatMessage,
+    IngestBatchSpec,
     IngestionSummary,
+    QueuedBatch,
     ProgressTick,
     SearchOutcome,
     StatusSnapshot,
 )
-from izvoria_desktop.domain.enums import ApplianceStatus, ChatMode, IngestMode, SearchMode
+from izvoria_desktop.domain.enums import ApplianceStatus, BatchStatus, ChatMode, IngestMode, SearchMode
 from izvoria_desktop.service.engine_bridge import EngineBridge
 from izvoria_desktop.service.log_relay import LogRelay
 from izvoria_desktop.ui import appearance, icons, theme
 from izvoria_desktop.ui import translate as tl
 from izvoria_desktop.ui.views.chat_view import ChatView
 from izvoria_desktop.ui.views.ingest_view import IngestView
+from izvoria_desktop.ui.views.library_view import LibraryView
 from izvoria_desktop.ui.views.report_view import ReportView
 from izvoria_desktop.ui.views.search_view import SearchView
 from izvoria_desktop.ui.widgets.status_bar import StatusBar, status_label
@@ -56,7 +59,7 @@ from izvoria_desktop.utils.i18n import N_, tr
 logger = logging.getLogger(__name__)
 
 # The nav button id IS the QStackedWidget index, so this order must match the views added in _build.
-_NAV = (N_("Chat"), N_("Search"), N_("Ingest"), N_("Report"))
+_NAV = (N_("Chat"), N_("Search"), N_("Ingest"), N_("Report"), N_("Library"))
 
 
 class MainWindow(QMainWindow):
@@ -82,6 +85,11 @@ class MainWindow(QMainWindow):
         self._ingest.set_languages(self._bridge.languages, self._bridge.active_language)
         self._ingest.set_links_available(self._bridge.links_available)
         self._show_active_language(self._bridge.active_language)
+        self._offer_glossaries(self._bridge.active_language)
+        try:
+            self._ingest.set_accepted_suffixes(self._bridge.accepted_suffixes())
+        except Exception as exc:   # configuration only; the picker still works without the file filter
+            logger.warning(f"File kinds unavailable: {exc}")
 
     # ---------- construction ----------
 
@@ -102,7 +110,8 @@ class MainWindow(QMainWindow):
         self._search = SearchView()
         self._ingest = IngestView()
         self._report = ReportView()
-        for view in (self._chat, self._search, self._ingest, self._report):
+        self._library = LibraryView()
+        for view in (self._chat, self._search, self._ingest, self._report, self._library):
             self._views.addWidget(view)
         body.addWidget(self._views, stretch=1)
 
@@ -293,6 +302,32 @@ class MainWindow(QMainWindow):
 
     def _connect(self) -> None:
         self._nav.idClicked.connect(self._views.setCurrentIndex)
+        self._nav.idClicked.connect(self._on_nav)
+
+        # Ingestion queue and glossaries
+        self._ingest.glossaryOptionsWanted.connect(self._offer_glossaries)
+        self._ingest.glossaryChosen.connect(self._bridge.remember_glossary)
+        self._ingest.glossaryImportRequested.connect(self._on_glossary_import)
+        self._ingest.batchCancelRequested.connect(self._bridge.cancel_batch)
+        self._ingest.batchStopRequested.connect(self._bridge.stop_batch)
+        self._ingest.batchDismissRequested.connect(self._bridge.dismiss_batch)
+        self._bridge.queueChanged.connect(self._ingest.set_queue)
+        self._bridge.batchStarted.connect(self._on_batch_started)
+        self._bridge.batchFinished.connect(self._on_batch_finished)
+
+        # Library
+        self._library.refreshRequested.connect(self._bridge.list_library)
+        self._library.profileEditRequested.connect(self._bridge.edit_source_profile)
+        self._library.deleteRequested.connect(self._bridge.delete_source)
+        self._bridge.libraryListed.connect(self._library.set_items)
+        self._bridge.profileSaved.connect(lambda _rid, item: self._library.apply_saved(item))
+        self._bridge.sourceDeleted.connect(lambda _rid, source_id: self._library.remove(source_id))
+
+        # Reports: rename and PDF
+        self._report.renameRequested.connect(self._bridge.rename_report)
+        self._report.pdfRequested.connect(self._bridge.export_report_pdf)
+        self._bridge.reportRenamed.connect(self._report.show_renamed)
+        self._bridge.reportPdfReady.connect(self._report.write_pdf)
 
         self._chat.chatRequested.connect(self._on_chat_requested)
         self._search.searchRequested.connect(self._on_search_requested)
@@ -355,6 +390,7 @@ class MainWindow(QMainWindow):
         self._language.setEnabled(False)
         for view in (self._chat, self._search, self._report):
             view.set_history_unavailable(N_("Start the appliance to see history."))
+        self._library.set_unavailable(tr("Start the appliance to see the library."))
         self._refresh_appliance_controls()
 
     def _refresh_appliance_controls(self) -> None:
@@ -411,6 +447,20 @@ class MainWindow(QMainWindow):
         self._bridge.list_conversations()
         self._bridge.list_searches()
         self._bridge.list_reports()
+        self._bridge.list_library()
+
+    def show_ingest(self) -> None:
+        """Brings the Ingest view (and its queue) forward, with its nav button checked."""
+        index = self._views.indexOf(self._ingest)
+        self._views.setCurrentIndex(index)
+        button = self._nav.button(index)
+        if button is not None:
+            button.setChecked(True)
+
+    @Slot(int)
+    def _on_nav(self, index: int) -> None:
+        if self._views.widget(index) is self._library and self._bridge.history_available:
+            self._bridge.list_library()
 
     @Slot(str, str)
     def _on_history_failed(self, method: str, message: str) -> None:
@@ -418,7 +468,11 @@ class MainWindow(QMainWindow):
             "list_conversations": self._chat,
             "list_searches": self._search,
             "list_reports": self._report,
+            "list_library": self._library,
         }.get(method)
+        if method == "list_library":
+            self._library.set_unavailable(tr("The library could not be loaded: {reason}", reason=message))
+            return
         if listing is not None:
             listing.set_history_unavailable(tr("History could not be loaded: {reason}", reason=message))
             return
@@ -441,6 +495,7 @@ class MainWindow(QMainWindow):
         self._search.set_busy(busy)
         self._ingest.set_busy(busy)
         self._report.set_busy(busy)
+        self._library.set_busy(busy)
         self._language.setEnabled(not busy and self._bridge.status is not ApplianceStatus.OFFLINE
                                   and self._bridge.status is not ApplianceStatus.ERROR)
         self._refresh_appliance_controls()
@@ -463,7 +518,42 @@ class MainWindow(QMainWindow):
 
     @Slot(int, object)
     def _on_ingest_finished(self, _request_id: int, summary: IngestionSummary) -> None:
-        self._ingest.show_summary(summary)
+        """Shown by _on_batch_finished, which knows the batch; the library has new files either way."""
+        if self._bridge.history_available:
+            self._bridge.list_library()
+
+    @Slot(object)
+    def _on_batch_started(self, batch: QueuedBatch) -> None:
+        self._ingest.start_run(videos=len(batch.spec.videos), mode=batch.spec.mode, label=batch.spec.label)
+
+    @Slot(object)
+    def _on_batch_finished(self, batch: Optional[QueuedBatch]) -> None:
+        if batch is None:
+            return
+        if batch.summary is not None:
+            self._ingest.show_summary(batch.summary)
+        elif batch.status is BatchStatus.FAILED:
+            self._ingest.show_failure(batch.error)
+
+    @Slot(str)
+    def _offer_glossaries(self, language: str) -> None:
+        try:
+            self._ingest.set_glossaries(language, self._bridge.glossary_options(language),
+                                        self._bridge.default_glossary(language))
+        except Exception as exc:
+            logger.warning(f"Glossaries unavailable for {language}: {exc}")
+            self._ingest.set_glossaries(language, [], None)
+
+    @Slot(str, str)
+    def _on_glossary_import(self, language: str, path: str) -> None:
+        try:
+            option = self._bridge.import_glossary(language, path)
+        except Exception as exc:
+            message = getattr(exc, "user_message", None) or str(exc)
+            self._ingest.show_glossary_problem(tr("The glossary was not imported: {reason}", reason=message))
+            return
+        self._bridge.remember_glossary(language, option.key)
+        self._offer_glossaries(language)
 
     @Slot(object)
     def _on_progress(self, tick: ProgressTick) -> None:
@@ -485,6 +575,8 @@ class MainWindow(QMainWindow):
             self._ingest.show_failure(message)
         elif current is self._report:
             self._report.show_failure(message)
+        elif current is self._library:
+            self._library.show_failure(message)
         self._status.apply(StatusSnapshot(status=self._bridge.status, detail=message))
         # A failed run still changed something worth listing (a report now FAILED, for one).
         self._refresh_history()
@@ -543,15 +635,15 @@ class MainWindow(QMainWindow):
         if self._bridge.resume_report(report_id) is not None:
             self._report.start_resume(report_id)
 
-    @Slot(str, object, str)
-    def _on_ingest_requested(self, path: str, mode: IngestMode, language: str) -> None:
-        if self._bridge.start_ingest(path, mode, language) is not None:
-            self._ingest.start_run()
+    @Slot(object)
+    def _on_ingest_requested(self, spec: IngestBatchSpec) -> None:
+        """Queued; the run view follows when the bridge starts the batch (batchStarted)."""
+        if self._bridge.enqueue_ingest(spec) is not None:
+            self._ingest.batch_accepted()
 
     @Slot(object, str)
     def _on_link_ingest_requested(self, videos: list, language: str) -> None:
-        if self._bridge.start_link_ingest(videos, language) is not None:
-            self._ingest.start_run(videos=len(videos))
+        self._bridge.start_link_ingest(videos, language, self._ingest.glossary_key_for(IngestMode.VIDEO))
 
     # ---------- shutdown ----------
 
@@ -560,7 +652,8 @@ class MainWindow(QMainWindow):
             event.accept()
             return
 
-        if (self._bridge.is_ingesting or self._bridge.is_researching) and not self._confirm_force_quit():
+        if (self._bridge.is_ingesting or self._bridge.has_queued_work or self._bridge.is_researching) \
+                and not self._confirm_force_quit():
             event.ignore()
             return
 
@@ -604,12 +697,15 @@ class MainWindow(QMainWindow):
         box.setText(
             tr("A report is being written.")
             if researching else
-            tr("Material is being added and this cannot be interrupted.")
+            tr("Material is being added, and batches may be waiting their turn.")
         )
-        box.setInformativeText(tr(
-            "Quitting now stops it partway. Some files may be left half-added and will need to be "
-            "added again."
-        ))
+        box.setInformativeText(
+            tr("Quitting now stops it partway. Some files may be left half-added and will need to be "
+               "added again.")
+            if researching else
+            tr("Quitting stops the running batch: the files it had not indexed yet are removed again, and the "
+               "waiting batches are dropped. Material from earlier batches is kept.")
+        )
         keep = box.addButton(tr("Keep running"), QMessageBox.ButtonRole.RejectRole)
         box.addButton(tr("Quit anyway"), QMessageBox.ButtonRole.DestructiveRole)
         box.setDefaultButton(keep)

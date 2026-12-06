@@ -13,15 +13,18 @@ one model at a time.
 import itertools
 import logging
 import uuid
-from typing import Dict, List, Optional
+from typing import Dict, FrozenSet, List, Optional
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 
-from izvoria_desktop.domain.entities import LanguageOption, StatusSnapshot
-from izvoria_desktop.domain.enums import ApplianceStatus, ChatMode, IngestMode, SearchMode
+from izvoria_desktop.domain.entities import (
+    GlossaryOption, IngestBatchSpec, LanguageOption, QueuedBatch, StatusSnapshot,
+)
+from izvoria_desktop.domain.enums import ApplianceStatus, BatchStatus, ChatMode, IngestMode, SearchMode
 from izvoria_desktop.domain.interfaces import IEngineGateway, IYouTubeLinks
 from izvoria_desktop.service.engine_worker import EngineWorker
 from izvoria_desktop.service.history_reader import HistoryReader
+from izvoria_desktop.service.ingest_queue import IngestQueue
 from izvoria_desktop.service.link_checker import LinkChecker
 from izvoria_desktop.utils.i18n import N_, tr
 
@@ -51,6 +54,9 @@ class EngineBridge(QObject):
     _shutdownRequested = Signal()
     _stopRequested = Signal(int)                      # rid -- stops the engine, keeps the worker thread
     _historyRequested = Signal(int, str, object)      # rid, gateway method, args -- to the READER thread
+    _ingestBatchRequested = Signal(int, object)       # rid, IngestBatchSpec
+    _editProfileRequested = Signal(int, object, str, str)  # rid, source_id, title, topic
+    _deleteSourceRequested = Signal(int, object)      # rid, source_id
 
     # Results, for views to connect to.
     booted = Signal()
@@ -77,6 +83,18 @@ class EngineBridge(QObject):
     reportLoaded = Signal(object)                 # ReportDocument
     reportPlanLoaded = Signal(object)             # ReportPlanDraft
     historyFailed = Signal(str, str)              # gateway method, user message
+    libraryListed = Signal(object)                # List[LibrarySource]
+    reportRenamed = Signal(object)                # ReportRef
+    reportPdfReady = Signal(str, object)          # destination path, PDF bytes
+
+    # The ingestion queue
+    queueChanged = Signal(object)                 # List[QueuedBatch], as the list shows them
+    batchStarted = Signal(object)                 # QueuedBatch now running
+    batchFinished = Signal(object)                # QueuedBatch, finished (done, stopped or failed)
+
+    # Library edits (worker thread)
+    profileSaved = Signal(int, object)            # rid, LibrarySource
+    sourceDeleted = Signal(int, object)           # rid, source_id
 
     # YouTube link checks (their own thread; no engine involved)
     linksChecked = Signal(object)                 # LinkCheck
@@ -116,6 +134,9 @@ class EngineBridge(QObject):
         self._hydrateRequested.connect(self._worker.run_hydrate)
         self._shutdownRequested.connect(self._worker.shutdown)
         self._stopRequested.connect(self._worker.stop_engine)
+        self._ingestBatchRequested.connect(self._worker.run_ingest_batch)
+        self._editProfileRequested.connect(self._worker.run_edit_profile)
+        self._deleteSourceRequested.connect(self._worker.run_delete_source)
 
         # Results out.
         self._worker.booted.connect(self._on_booted)
@@ -131,7 +152,12 @@ class EngineBridge(QObject):
         self._worker.activeLanguage.connect(self._on_active_language)
         self._worker.languageSwitched.connect(self._on_language_switched)
         self._worker.progressed.connect(self.progressTicked)
+        self._worker.progressed.connect(self._repeat_stop_if_pending)
         self._worker.failed.connect(self._on_failed)
+        # Bound methods, not lambdas: a lambda has no owner, so PySide runs it on the worker thread the moment the
+        # worker emits, and a quick result was announced before the GUI thread had connected to it
+        self._worker.profileReady.connect(self._on_profile_ready)
+        self._worker.sourceDeleted.connect(self._on_source_deleted)
 
         # DirectConnection, deliberately. `finished` is emitted on the worker thread while stop()
         # is blocked in thread.wait() on the GUI thread. A QThread object's affinity is the GUI
@@ -149,6 +175,10 @@ class EngineBridge(QObject):
         # reads run on their own thread so they stay usable while ingestion or a report holds the worker
         # for hours. Safe because HistoryReader only reaches database-only gateway methods.
         self._history_args: Dict[int, tuple] = {}
+        self._pdf_destinations: Dict[int, str] = {}
+        # The ingestion queue, and which request runs which batch
+        self._queue = IngestQueue(on_change=self.queueChanged.emit)
+        self._batch_for_request: Dict[int, int] = {}
         self._reader_thread = QThread()
         self._reader_thread.setObjectName("izvoria-history")
         self._reader = HistoryReader(gateway)
@@ -252,12 +282,123 @@ class EngineBridge(QObject):
         return request_id
 
     def start_ingest(self, path: str, mode: IngestMode, language: str) -> Optional[int]:
-        request_id = self._begin(
-            "ingest", ApplianceStatus.INGESTING, N_("Adding material…")
-        )
+        """A folder as one batch; queued like any other. Returns the batch id."""
+        return self.enqueue_ingest(IngestBatchSpec(targets=(path,), mode=mode, language=language, label=path))
+
+    # ---------- the ingestion queue ----------
+
+    def enqueue_ingest(self, spec: IngestBatchSpec) -> Optional[int]:
+        """
+        Adds a batch to the queue and starts it at once when the appliance is free. Refused (None) only while the
+        appliance is down: a batch queued behind a chat turn or another batch simply waits its turn.
+        """
+        if self._stopped or self._status in (ApplianceStatus.OFFLINE, ApplianceStatus.BOOTING, ApplianceStatus.ERROR):
+            self.failed.emit(0, tr("The appliance is not running yet."))
+            return None
+        batch_id = self._queue.enqueue(spec)
+        self._dispatch_next()
+        return batch_id
+
+    def cancel_batch(self, batch_id: int) -> bool:
+        """Takes a batch that hasn't started out of the queue."""
+        return self._queue.cancel(batch_id)
+
+    def stop_batch(self, batch_id: int) -> bool:
+        """
+        Stops the running batch at its next checkpoint. Calls the gateway DIRECTLY from the GUI thread, like
+        request_report_cancel and for the same reason: the worker is busy running the batch being stopped.
+        Safe because the engine only sets a flag.
+        """
+        running = self._queue.running()
+        if running is None or running.batch_id != batch_id or not self._queue.request_stop(batch_id):
+            return False
+        if not self._gateway.request_ingest_stop():
+            logger.info("Stop asked, but no batch was running in the engine yet; it stops at its first checkpoint.")
+        return True
+
+    def _repeat_stop_if_pending(self, _tick) -> None:
+        """
+        A Stop pressed in the moment between dispatching a batch and the engine starting it found nothing to stop.
+        Every tick of a batch marked STOPPING asks again, so such a stop lands at the batch's first checkpoint.
+        Setting the engine's flag twice is harmless.
+        """
+        running = self._queue.running()
+        if running is not None and running.status is BatchStatus.STOPPING:
+            self._gateway.request_ingest_stop()
+
+    def dismiss_batch(self, batch_id: int) -> bool:
+        return self._queue.dismiss(batch_id)
+
+    @property
+    def queued_batches(self) -> List[QueuedBatch]:
+        return self._queue.visible()
+
+    @property
+    def has_queued_work(self) -> bool:
+        """A batch runs or waits: what closing the window has to ask about."""
+        return self._queue.has_work
+
+    def _dispatch_next(self) -> None:
+        """Starts the next waiting batch when nothing else holds the appliance."""
+        if self._stopped or self._pending or self._status not in (ApplianceStatus.READY,):
+            return
+        batch = self._queue.next_to_run()
+        if batch is None:
+            return
+        request_id = self._begin("ingest", ApplianceStatus.INGESTING, N_("Adding material…"))
+        if request_id is None:
+            self._queue.fail(batch.batch_id, tr("The appliance is already working on something."))
+            return
+        self._batch_for_request[request_id] = batch.batch_id
+        self.batchStarted.emit(batch)
+        self._ingestBatchRequested.emit(request_id, batch.spec)
+
+    # ---------- glossaries and file kinds (configuration and files only: safe on the GUI thread) ----------
+
+    def accepted_suffixes(self) -> Dict[IngestMode, FrozenSet[str]]:
+        return self._gateway.accepted_suffixes()
+
+    def glossary_options(self, language: str) -> List[GlossaryOption]:
+        return self._gateway.glossary_options(language)
+
+    def default_glossary(self, language: str) -> Optional[str]:
+        return self._gateway.default_glossary(language)
+
+    def remember_glossary(self, language: str, key: Optional[str]) -> None:
+        self._gateway.remember_glossary(language, key)
+
+    def import_glossary(self, language: str, path: str) -> GlossaryOption:
+        """Raises a DesktopError (InvalidRequestError) naming what is wrong with the file."""
+        return self._gateway.import_glossary(language, path)
+
+    # ---------- library ----------
+
+    def list_library(self) -> Optional[int]:
+        return self._history("list_library")
+
+    def edit_source_profile(self, source_id: uuid.UUID, title: str, topic: str) -> Optional[int]:
+        request_id = self._begin("edit_profile", ApplianceStatus.WORKING, N_("Saving…"))
         if request_id is None:
             return None
-        self._ingestRequested.emit(request_id, path, mode, language)
+        self._editProfileRequested.emit(request_id, source_id, title, topic)
+        return request_id
+
+    def delete_source(self, source_id: uuid.UUID) -> Optional[int]:
+        request_id = self._begin("delete_source", ApplianceStatus.WORKING, N_("Deleting…"))
+        if request_id is None:
+            return None
+        self._deleteSourceRequested.emit(request_id, source_id)
+        return request_id
+
+    # ---------- reports: rename and PDF (reader thread) ----------
+
+    def rename_report(self, report_id: uuid.UUID, title: str) -> Optional[int]:
+        return self._history("rename_report", report_id, title)
+
+    def export_report_pdf(self, report_id: uuid.UUID, destination: str) -> Optional[int]:
+        request_id = self._history("export_report_pdf", report_id)
+        if request_id is not None:
+            self._pdf_destinations[request_id] = destination
         return request_id
 
     @property
@@ -271,15 +412,13 @@ class EngineBridge(QObject):
         self._linkCheckRequested.emit(list(links))
         return True
 
-    def start_link_ingest(self, videos: list, language: str) -> Optional[int]:
-        """Downloads the YouTube videos, then ingests them as a Video batch: one "ingest" job from start to end."""
+    def start_link_ingest(self, videos: list, language: str, glossary_key: Optional[str] = None) -> Optional[int]:
+        """Downloads the YouTube videos, then ingests them as a Video batch: one queued batch from start to end."""
         if self._links is None:
             return None
-        request_id = self._begin("ingest", ApplianceStatus.INGESTING, N_("Adding material…"))
-        if request_id is None:
-            return None
-        self._linkIngestRequested.emit(request_id, list(videos), language)
-        return request_id
+        return self.enqueue_ingest(IngestBatchSpec(targets=(), mode=IngestMode.VIDEO, language=language,
+                                                   glossary_key=glossary_key, videos=tuple(videos),
+                                                   label=tr("YouTube videos")))
 
     def switch_language(self, code: str) -> Optional[int]:
         """Rebuilds the engine in `code` on the worker thread. None when refused or already active."""
@@ -376,9 +515,18 @@ class EngineBridge(QObject):
             self.reportLoaded.emit(payload)
         elif method == "load_report_plan":
             self.reportPlanLoaded.emit(payload)
+        elif method == "list_library":
+            self.libraryListed.emit(payload)
+        elif method == "rename_report":
+            self.reportRenamed.emit(payload)
+            self.list_reports()
+        elif method == "export_report_pdf":
+            destination = self._pdf_destinations.pop(request_id, "")
+            self.reportPdfReady.emit(destination, payload)
 
     def _on_history_failed(self, request_id: int, method: str, message: str) -> None:
         self._history_args.pop(request_id, None)
+        self._pdf_destinations.pop(request_id, None)
         self.historyFailed.emit(method, message)
 
     def request_report_cancel(self, report_id) -> bool:
@@ -437,6 +585,7 @@ class EngineBridge(QObject):
     def _on_booted(self) -> None:
         self._set_status(ApplianceStatus.READY, N_("Ready"))
         self.booted.emit()
+        self._dispatch_next()
 
     def _on_engine_stopped(self, request_id: int) -> None:
         # Not _settle: that would report the appliance READY
@@ -447,18 +596,36 @@ class EngineBridge(QObject):
         self.stopped.emit()
 
     def _on_ingest_done(self, request_id: int, summary) -> None:
-        self._settle(request_id, self.ingestFinished, summary)
+        batch_id = self._batch_for_request.pop(request_id, None)
+        if batch_id is not None:
+            self._queue.finish(batch_id, summary)
+        self._settle(request_id, self.ingestFinished, summary, dispatch=False)
+        if batch_id is not None:
+            self.batchFinished.emit(self._queue.get(batch_id))
+        self._dispatch_next()
 
-    def _settle(self, request_id: int, signal: Signal, payload) -> None:
+    def _settle(self, request_id: int, signal: Signal, payload, dispatch: bool = True) -> None:
         self._pending.pop(request_id, None)
         if not self._pending:
             self.busyChanged.emit(False)
             self._set_status(ApplianceStatus.READY, N_("Ready"))
         signal.emit(request_id, payload)
+        if dispatch:
+            # A batch queued while a chat turn or a search ran starts as soon as the appliance is free
+            self._dispatch_next()
+
+    def _on_profile_ready(self, request_id: int, item) -> None:
+        self._settle(request_id, self.profileSaved, item)
+
+    def _on_source_deleted(self, request_id: int, source_id) -> None:
+        self._settle(request_id, self.sourceDeleted, source_id)
 
     def _on_failed(self, request_id: int, message: str, error) -> None:
         was_boot = self._status is ApplianceStatus.BOOTING
         self._pending.pop(request_id, None)
+        batch_id = self._batch_for_request.pop(request_id, None)
+        if batch_id is not None:
+            self._queue.fail(batch_id, message)
         if not self._pending:
             self.busyChanged.emit(False)
             self._set_status(
@@ -466,6 +633,10 @@ class EngineBridge(QObject):
                 message if was_boot else "Ready",
             )
         self.failed.emit(request_id, message)
+        if batch_id is not None:
+            self.batchFinished.emit(self._queue.get(batch_id))
+        if not was_boot:
+            self._dispatch_next()
 
     # ---------- teardown ----------
 
@@ -478,6 +649,14 @@ class EngineBridge(QObject):
         if self._stopped:
             return True
         self._stopped = True
+        # Nothing waiting may start now, and a running batch is asked to stop at its next checkpoint
+        for batch in self._queue.visible():
+            if batch.status is BatchStatus.WAITING:
+                self._queue.cancel(batch.batch_id)
+        running = self._queue.running()
+        if running is not None:
+            self._queue.request_stop(running.batch_id)
+            self._gateway.request_ingest_stop()
         # The reader first: a history read is short, and it must not outlive the engine it reads through.
         self._reader_thread.quit()
         self._reader_thread.wait(min(timeout_ms, 10000))

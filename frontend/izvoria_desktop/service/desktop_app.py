@@ -10,8 +10,11 @@ it does is not cosmetic -- two of its four lines decide whether the app reads th
 
 import logging
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import List, Optional
+
+from izvoria_desktop.domain.enums import IngestMode
 
 logger = logging.getLogger(__name__)
 
@@ -100,14 +103,39 @@ def _sample_clip() -> Optional[str]:
     return None
 
 
+def parse_enqueue(entry: str) -> "IngestBatchSpec":
+    """
+    "kind:path" or "kind:language:path" (kind: video, audio, document, image; language default "en"). The path
+    may itself hold colons; only the first one or two separate fields. Raises ValueError on a malformed entry.
+    """
+    from izvoria_desktop.domain.entities import IngestBatchSpec
+    kind, _, rest = entry.partition(":")
+    try:
+        ingest_mode = IngestMode(kind.strip().lower())
+    except ValueError:
+        raise ValueError(f"'{kind}' is not a batch kind (video, audio, document, image).")
+    language, separator, path = rest.partition(":")
+    if not separator or "/" in language or len(language) > 5:
+        language, path = "en", rest
+    if not path.strip():
+        raise ValueError(f"'{entry}' names no file or folder.")
+    return IngestBatchSpec(targets=(path,), mode=ingest_mode, language=language.strip(), label=path)
+
+
 def run(
     argv: List[str],
     stub: bool = False,
     autostart: bool = False,
     mode: Optional[str] = None,
+    enqueue: Optional[List[str]] = None,
 ) -> int:
-    """`mode` picks light or dark; None falls back to the mode last picked in the app, then ONYX_MODE, then dark."""
+    """
+    `mode` picks light or dark; None falls back to the mode last picked in the app, then ONYX_MODE, then dark.
+    `enqueue` lists batches ("video:/path", "document:en:/path") queued once the appliance is up, as if added in
+    the Ingest view; parsed by parse_enqueue. They implicitly start the appliance.
+    """
     # Imported here, after apply_runtime_environment() has run.
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
     from izvoria_desktop.service.engine_bridge import EngineBridge
@@ -144,7 +172,16 @@ def run(
         stub_mode=stub,
     )
     window.show()
-    if autostart:
+    batches = [parse_enqueue(entry) for entry in (enqueue or [])]
+    if batches:
+        def queue_them() -> None:
+            for spec in batches:
+                if spec.mode in (IngestMode.VIDEO, IngestMode.AUDIO):
+                    spec = replace(spec, glossary_key=bridge.default_glossary(spec.language))
+                bridge.enqueue_ingest(spec)
+            window.show_ingest()
+        bridge.booted.connect(queue_them, Qt.ConnectionType.SingleShotConnection)
+    if autostart or batches:
         bridge.boot()
 
     exit_code = app.exec()

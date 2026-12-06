@@ -638,14 +638,15 @@ class TestDocuments:
         from izvoria_desktop.domain.enums import IngestMode
 
         gateway, engine = gateway_and_engine
-        engine.ingest_documents.return_value = MagicMock(
+        from app.features.storage.domain.entities import SourceType
+        engine.ingest.return_value = MagicMock(
             target_path="/docs", total_files_scanned=2, successful_ingestions=2, failed_ingestions=0,
-            vectors_created=30, clips_extracted=0, pages_converted=17, total_duration_seconds=12.0, errors={})
+            vectors_created=30, clips_extracted=0, pages_converted=17, total_duration_seconds=12.0, errors={},
+            files_of_kind=2, skipped_by_kind={}, cancelled=False, removed_unfinished=0)
 
         summary = gateway.ingest("/docs", IngestMode.DOCUMENT, "en")
 
-        engine.ingest_documents.assert_called_once_with("/docs")
-        engine.ingest_videos.assert_not_called()
+        engine.ingest.assert_called_once_with(SourceType.DOCUMENT, "/docs", glossary=None)
         assert summary.pages_converted == 17
 
 
@@ -687,15 +688,16 @@ class TestImagesAndLines:
         from izvoria_desktop.domain.enums import IngestMode
 
         gateway, engine = gateway_and_engine
-        engine.ingest_images.return_value = MagicMock(
+        from app.features.storage.domain.entities import SourceType
+        engine.ingest.return_value = MagicMock(
             target_path="/photos", total_files_scanned=3, successful_ingestions=3, failed_ingestions=0,
             vectors_created=3, clips_extracted=0, pages_converted=0, images_described=3,
-            total_duration_seconds=40.0, errors={})
+            total_duration_seconds=40.0, errors={}, files_of_kind=3, skipped_by_kind={}, cancelled=False,
+            removed_unfinished=0)
 
         summary = gateway.ingest("/photos", IngestMode.IMAGE, "en")
 
-        engine.ingest_images.assert_called_once_with("/photos")
-        engine.ingest_documents.assert_not_called()
+        engine.ingest.assert_called_once_with(SourceType.IMAGE, "/photos", glossary=None)
         assert summary.images_described == 3
 
 
@@ -883,10 +885,12 @@ class TestLanguage:
         gateway, engine = gateway_and_engine
         order = []
         monkeypatch.setattr(gateway, "switch_language", lambda code: order.append(("switch", code)))
-        engine.ingest_audios.side_effect = lambda path: order.append(("ingest", path)) or MagicMock(
+        engine.ingest.side_effect = lambda kind, path, glossary=None: order.append(("ingest", path)) or MagicMock(
             target_path=path, total_files_scanned=1, successful_ingestions=1, failed_ingestions=0,
             vectors_created=3, clips_extracted=0, pages_converted=0, images_described=0,
-            total_duration_seconds=1.0, errors={})
+            total_duration_seconds=1.0, errors={}, files_of_kind=1, skipped_by_kind={}, cancelled=False,
+            removed_unfinished=0)
+        monkeypatch.setattr(gateway, "remember_glossary", lambda *a: None)
 
         gateway.ingest("/sr", IngestMode.AUDIO, "sr")
 
@@ -903,3 +907,82 @@ class TestLanguage:
 
         assert switched == ["sr"]
         engine.resume_research_report.assert_called_once_with(REPORT_ID)
+
+
+class TestBatchesLibraryAndFormulas:
+    def _report(self, **extra):
+        fields = dict(target_path="/m", total_files_scanned=5, successful_ingestions=2, failed_ingestions=0,
+                      vectors_created=10, clips_extracted=0, pages_converted=0, images_described=0,
+                      total_duration_seconds=3.0, errors={}, files_of_kind=3, skipped_by_kind={"document": 2},
+                      cancelled=False, removed_unfinished=0)
+        fields.update(extra)
+        return MagicMock(**fields)
+
+    def test_a_batch_of_several_targets_goes_to_the_engine_with_its_glossary(self, gateway_and_engine, monkeypatch,
+                                                                            tmp_path):
+        from app.features.domain_adaptation.domain.entities import GlossaryChoice
+        from app.features.storage.domain.entities import SourceType
+        from izvoria_desktop.data.glossary_catalog import GlossaryCatalog
+        from izvoria_desktop.domain.entities import IngestBatchSpec
+        from izvoria_desktop.domain.enums import IngestMode
+
+        gateway, engine = gateway_and_engine
+        monkeypatch.setattr(gateway, "switch_language", lambda code: None)
+        builtin = tmp_path / "g"
+        (builtin / "en").mkdir(parents=True)
+        (builtin / "en" / "prop_trading_macro.json").write_text("{}")
+        gateway._glossaries = GlossaryCatalog(builtin, tmp_path / "i", tmp_path / "c.json")
+        engine.ingest.return_value = self._report()
+
+        summary = gateway.ingest_batch(IngestBatchSpec(targets=("/a", "/b.mp4"), mode=IngestMode.VIDEO,
+                                                       language="en", glossary_key="builtin:prop_trading_macro"))
+
+        engine.ingest.assert_called_once_with(SourceType.VIDEO, ["/a", "/b.mp4"],
+                                              glossary=GlossaryChoice(industry="PROP_TRADING_MACRO"))
+        assert (summary.files, summary.skipped, summary.skipped_by_kind) == (3, 2, (("document", 2),))
+
+    def test_a_stopped_batch_is_a_summary_not_a_failure(self, gateway_and_engine, monkeypatch):
+        from izvoria_desktop.domain.entities import IngestBatchSpec
+        from izvoria_desktop.domain.enums import IngestMode
+        gateway, engine = gateway_and_engine
+        monkeypatch.setattr(gateway, "switch_language", lambda code: None)
+        engine.ingest.return_value = self._report(cancelled=True, removed_unfinished=3)
+
+        summary = gateway.ingest_batch(IngestBatchSpec(targets=("/d",), mode=IngestMode.DOCUMENT, language="en"))
+
+        assert summary.stopped and summary.removed == 3
+
+    def test_stop_calls_the_engine_and_never_raises(self, gateway_and_engine):
+        gateway, engine = gateway_and_engine
+        engine.cancel_ingestion.return_value = True
+        assert gateway.request_ingest_stop() is True
+        engine.cancel_ingestion.side_effect = RuntimeError("x")
+        assert gateway.request_ingest_stop() is False
+
+    def test_the_library_joins_sources_with_their_titles(self, gateway_and_engine):
+        gateway, engine = gateway_and_engine
+        source = MagicMock(id=uuid.uuid4(), language="en", created_at=None)
+        source.name = "talk.mp4"
+        source.source_type.value = "video"
+        engine.list_sources.return_value = [source]
+        engine.list_source_profiles.return_value = [MagicMock(source_id=source.id,
+                                                              profile=MagicMock(title="Talk", topic="Rates"))]
+
+        [item] = gateway.list_library()
+
+        assert (item.name, item.title, item.topic, item.source_type, item.indexed) == (
+            "talk.mp4", "Talk", "Rates", "video", True)
+
+    def test_formulas_become_images_and_money_stays_text(self, gateway_and_engine):
+        gateway, _engine = gateway_and_engine
+        markdown = "Elasticity is $\\frac{\\Delta Q}{Q}$ while the price fell from $6.40 to $3.00 [Doc 1](izvoria://doc/1)."
+
+        display, formulas = gateway._typeset(markdown)
+
+        assert len(formulas) == 1 and formulas[0].svg.startswith(b"<svg")
+        assert "![formula](izvoria-math://0)" in display
+        assert "$6.40" in display and "izvoria://doc/1" in display
+
+    def test_a_report_without_formulas_renders_as_it_is(self, gateway_and_engine):
+        gateway, _engine = gateway_and_engine
+        assert gateway._typeset("No math here, just $5 and $7.") == ("", ())

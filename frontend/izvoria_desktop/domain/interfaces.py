@@ -3,13 +3,16 @@
 
 import uuid
 from abc import ABC, abstractmethod
-from typing import Callable, List, Optional
+from typing import Callable, Dict, FrozenSet, List, Optional
 
 from izvoria_desktop.domain.entities import (
     ChatMessage,
     ConversationRef,
     Evidence,
+    GlossaryOption,
+    IngestBatchSpec,
     IngestionSummary,
+    LibrarySource,
     LanguageOption,
     LinkCheck,
     LinkDownload,
@@ -90,6 +93,73 @@ class IEngineGateway(ABC):
         Runs a batch pipeline to completion. Very long and not interruptible; blocks live
         inference for its whole duration.
         """
+
+    @abstractmethod
+    def ingest_batch(self, spec: IngestBatchSpec) -> IngestionSummary:
+        """
+        Runs one queued batch: any mix of files and folders of `spec.mode`, in `spec.language` (switched to first),
+        with the glossary `spec.glossary_key` names for Video and Audio. Very long. A batch stopped with
+        request_ingest_stop returns normally with `stopped=True`: a stop is not a failure.
+        """
+
+    @abstractmethod
+    def request_ingest_stop(self) -> bool:
+        """
+        Asks the running batch to stop at its next checkpoint, returning whether one was running.
+
+        Called DIRECTLY from the GUI thread like request_report_cancel, for the same reason: the worker is busy
+        running the batch this is stopping. Only sets a flag; never raises.
+        """
+
+    @abstractmethod
+    def accepted_suffixes(self) -> Dict[IngestMode, FrozenSet[str]]:
+        """The file suffixes each kind of batch takes (".mp4", ...). Configuration only, callable before boot."""
+
+    @abstractmethod
+    def glossary_options(self, language: str) -> List[GlossaryOption]:
+        """The glossaries a batch in `language` can use: the shipped ones, then the imported ones. Files only."""
+
+    @abstractmethod
+    def default_glossary(self, language: str) -> Optional[str]:
+        """The key of the glossary last used for `language` (or the configured one at first). Files only."""
+
+    @abstractmethod
+    def remember_glossary(self, language: str, key: Optional[str]) -> None:
+        """Remembers the glossary chosen for `language`, for the next batch and the next start. Files only."""
+
+    @abstractmethod
+    def import_glossary(self, language: str, path: str) -> GlossaryOption:
+        """
+        Checks a glossary JSON (the same check the web version runs) and adds it for `language`. Raises
+        InvalidRequestError naming what is wrong; never writes into the shipped glossaries. Files only.
+        """
+
+    # ---------- library ----------
+
+    @abstractmethod
+    def list_library(self) -> List[LibrarySource]:
+        """Every ingested file, newest first, with its title and topic. Database only (reader thread)."""
+
+    @abstractmethod
+    def edit_source_profile(self, source_id: uuid.UUID, title: str, topic: str) -> LibrarySource:
+        """Saves a file's title and topic and re-indexes its source line. Loads the embedder: worker only."""
+
+    @abstractmethod
+    def delete_source(self, source_id: uuid.UUID) -> int:
+        """
+        Removes an ingested file and everything made from it; returns how many vault files were removed.
+        Refused while a batch is ingesting. Worker only, so it never runs beside an ingestion.
+        """
+
+    # ---------- reports: rename and PDF ----------
+
+    @abstractmethod
+    def rename_report(self, report_id: uuid.UUID, title: str) -> ReportRef:
+        """Gives a stored report a new title. Database only (reader thread)."""
+
+    @abstractmethod
+    def export_report_pdf(self, report_id: uuid.UUID) -> bytes:
+        """The report typeset as a PDF. Database and CPU only, no model (reader thread)."""
 
     @abstractmethod
     def propose_report_plan(self, topic: str, mode: ReportMode) -> ReportPlanDraft:

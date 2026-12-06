@@ -18,14 +18,19 @@ import logging
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from izvoria_desktop.domain.entities import (
     ChatMessage,
     ConversationRef,
     Evidence,
+    GlossaryOption,
+    IngestBatchSpec,
     IngestionSummary,
     LanguageOption,
+    LibrarySource,
+    MathFormula,
     ProgressTick,
     ReasoningStep,
     ReportDocument,
@@ -47,6 +52,7 @@ from izvoria_desktop.domain.enums import (
     SearchMode,
     TurnOutcome,
 )
+from izvoria_desktop.data.glossary_catalog import GlossaryCatalog, GlossaryImportError
 from izvoria_desktop.domain.interfaces import IEngineGateway
 from izvoria_desktop.exceptions.gateway import ApplianceOfflineError, InvalidRequestError
 from izvoria_desktop.utils.error_mapper import map_engine_error
@@ -72,8 +78,17 @@ def _import_engine() -> Dict[str, Any]:
     from app.features.deep_research_report.domain.entities import OutlineSection, SubQuestion
     from app.features.deep_research_report.utils import markdown_renderer
     from app.core.anchors.utils.formatting import format_location
+    from app.features.storage.domain.entities import SourceType
+    from app.features.domain_adaptation.domain.entities import GlossaryChoice
+    from app.features.report_export.service.report_export_api import ReportExportAPI
+    from app.features.report_export.utils import math_render, math_text
 
     _engine_modules.update(
+        SourceType=SourceType,
+        GlossaryChoice=GlossaryChoice,
+        ReportExportAPI=ReportExportAPI,
+        math_render=math_render,
+        math_text=math_text,
         bootstrapper=IzvoriaBootstrapper,
         SearchQuery=SearchQuery,
         normalize_citation_tags=normalize_citation_tags,
@@ -97,6 +112,7 @@ class IzvoriaEngineGateway(IEngineGateway):
     def __init__(self) -> None:
         self._engine = None
         self._progress: Optional[Callable[[ProgressTick], None]] = None
+        self._glossaries: Optional[GlossaryCatalog] = None
 
     # ---------- lifecycle ----------
 
@@ -473,6 +489,11 @@ class IzvoriaEngineGateway(IEngineGateway):
         """
         modules = _import_engine()
         markdown = modules["markdown_renderer"].render(report, link_citations=True)
+        try:
+            display_markdown, formulas = self._typeset(markdown)
+        except Exception as exc:
+            logger.warning(f"Formulas could not be typeset: {exc}")
+            display_markdown, formulas = "", ()
 
         evidence: List[Evidence] = []
         try:
@@ -518,6 +539,8 @@ class IzvoriaEngineGateway(IEngineGateway):
             rounds_used=report.rounds_used,
             indexed_source_count=report.indexed_source_count,
             swept_source_count=report.swept_source_count,
+            display_markdown=display_markdown,
+            formulas=formulas,
         )
 
     def hydrate_evidence(self, chunk_ids: List[uuid.UUID]) -> List[Evidence]:
@@ -539,18 +562,24 @@ class IzvoriaEngineGateway(IEngineGateway):
     # ---------- ingestion ----------
 
     def ingest(self, path: str, mode: IngestMode, language: str) -> IngestionSummary:
+        return self.ingest_batch(IngestBatchSpec(targets=(path,), mode=mode, language=language))
+
+    def ingest_batch(self, spec: IngestBatchSpec) -> IngestionSummary:
         self._require_engine()
         # A batch is transcribed and indexed in its own language, so the engine is rebuilt in it first
-        self.switch_language(language)
+        self.switch_language(spec.language)
         engine = self._require_engine()
+        modules = _import_engine()
         try:
-            ingest = {
-                IngestMode.VIDEO: engine.ingest_videos,
-                IngestMode.AUDIO: engine.ingest_audios,
-                IngestMode.DOCUMENT: engine.ingest_documents,
-                IngestMode.IMAGE: engine.ingest_images,
-            }[mode]
-            report = ingest(path)
+            glossary = None
+            if spec.mode in (IngestMode.VIDEO, IngestMode.AUDIO) and spec.glossary_key:
+                option = self._catalog().find(spec.language, spec.glossary_key)
+                if option is None:
+                    raise InvalidRequestError(tr("The chosen glossary is no longer available. Pick another one."))
+                glossary = modules["GlossaryChoice"](industry=option.industry, root=option.root)
+            kind = modules["SourceType"](spec.mode.value)
+            targets = list(spec.targets)
+            report = engine.ingest(kind, targets[0] if len(targets) == 1 else targets, glossary=glossary)
             return IngestionSummary(
                 target_path=report.target_path,
                 scanned=report.total_files_scanned,
@@ -562,9 +591,170 @@ class IzvoriaEngineGateway(IEngineGateway):
                 images_described=report.images_described,
                 duration_seconds=report.total_duration_seconds,
                 errors=tuple(sorted(report.errors.items())),
+                files_of_kind=report.files_of_kind,
+                skipped_by_kind=tuple(sorted(report.skipped_by_kind.items())),
+                stopped=report.cancelled,
+                removed=report.removed_unfinished,
             )
         except Exception as exc:
-            raise map_engine_error(exc, context=f"{mode.value.capitalize()} ingestion")
+            raise map_engine_error(exc, context=f"{spec.mode.value.capitalize()} ingestion")
+
+    def request_ingest_stop(self) -> bool:
+        """GUI thread, bypassing the worker on purpose -- see IEngineGateway. Never raises."""
+        if self._engine is None:
+            return False
+        try:
+            return bool(self._engine.cancel_ingestion())
+        except Exception as exc:
+            logger.error(f"Could not ask the batch to stop: {exc}")
+            return False
+
+    def accepted_suffixes(self) -> Dict[IngestMode, FrozenSet[str]]:
+        from app.features.document_conversion.service.conversion_api import DOCUMENT_KINDS
+        from app.features.scanner.utils.filters import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+        return {
+            IngestMode.VIDEO: frozenset(VIDEO_EXTENSIONS),
+            IngestMode.AUDIO: frozenset(AUDIO_EXTENSIONS),
+            IngestMode.DOCUMENT: frozenset(DOCUMENT_KINDS),
+            IngestMode.IMAGE: frozenset(IMAGE_EXTENSIONS),
+        }
+
+    # ---------- glossaries (files only) ----------
+
+    def _catalog(self) -> GlossaryCatalog:
+        if self._glossaries is None:
+            from app.core.config import settings
+            data = Path(settings.DATA_DIR) / settings.ENV
+            self._glossaries = GlossaryCatalog(
+                builtin_root=settings.BASE_DIR / "data" / "glossaries",
+                imported_root=data / "glossaries",
+                state_file=data / "glossary_choice.json",
+                configured_industry=settings.APPLIANCE_INDUSTRY,
+            )
+        return self._glossaries
+
+    def glossary_options(self, language: str) -> List[GlossaryOption]:
+        return self._catalog().options(language)
+
+    def default_glossary(self, language: str) -> Optional[str]:
+        return self._catalog().default(language)
+
+    def remember_glossary(self, language: str, key: Optional[str]) -> None:
+        self._catalog().remember(language, key)
+
+    def import_glossary(self, language: str, path: str) -> GlossaryOption:
+        try:
+            return self._catalog().import_file(language, path)
+        except GlossaryImportError as exc:
+            details = "\n".join(f"• {problem}" for problem in exc.problems[:8])
+            raise InvalidRequestError(f"{exc}\n{details}".strip())
+
+    # ---------- library ----------
+
+    def list_library(self) -> List[LibrarySource]:
+        engine = self._require_engine()
+        try:
+            sources = engine.list_sources()
+            profiled = {p.source_id: p.profile for p in engine.list_source_profiles()}
+            return [self._library_source(source, profiled.get(source.id), source.id in profiled)
+                    for source in sources]
+        except Exception as exc:
+            raise map_engine_error(exc, context="Listing the library")
+
+    def edit_source_profile(self, source_id: uuid.UUID, title: str, topic: str) -> LibrarySource:
+        engine = self._require_engine()
+        try:
+            profile = engine.edit_source_profile(source_id, title, topic)
+            return LibrarySource(source_id=source_id, name="", source_type="", title=profile.title,
+                                 topic=profile.topic or "", indexed=True)
+        except Exception as exc:
+            raise map_engine_error(exc, context="Saving a title and topic")
+
+    def delete_source(self, source_id: uuid.UUID) -> int:
+        engine = self._require_engine()
+        try:
+            return engine.delete_source(source_id).files_removed
+        except Exception as exc:
+            raise map_engine_error(exc, context="Deleting a file from the library")
+
+    @staticmethod
+    def _library_source(source: Any, profile: Any, indexed: bool) -> LibrarySource:
+        return LibrarySource(
+            source_id=source.id,
+            name=source.name,
+            source_type=getattr(source.source_type, "value", str(source.source_type)),
+            language=getattr(source, "language", None),
+            created_at=getattr(source, "created_at", None),
+            title=profile.title if profile is not None else "",
+            topic=(profile.topic or "") if profile is not None else "",
+            indexed=indexed,
+        )
+
+    # ---------- reports: rename and PDF ----------
+
+    def rename_report(self, report_id: uuid.UUID, title: str) -> ReportRef:
+        engine = self._require_engine()
+        try:
+            renamed = engine.rename_research_report(report_id, " ".join(title.split()))
+            if renamed is None:
+                raise InvalidRequestError(tr("That report no longer exists."))
+            return ReportRef(report_id=renamed.id, topic=renamed.topic, status=ReportRunStatus(renamed.status.value),
+                             created_at=getattr(renamed, "created_at", None),
+                             completed_at=getattr(renamed, "completed_at", None),
+                             section_count=len(getattr(renamed, "written_sections", []) or []),
+                             evidence_count=len(getattr(renamed, "evidence", []) or []), title=renamed.title)
+        except Exception as exc:
+            raise map_engine_error(exc, context="Renaming a report")
+
+    def export_report_pdf(self, report_id: uuid.UUID) -> bytes:
+        engine = self._require_engine()
+        modules = _import_engine()
+        try:
+            report = engine.get_report(report_id)
+            if report is None:
+                raise InvalidRequestError(tr("That report no longer exists."))
+            return modules["ReportExportAPI"]().pdf(report)
+        except Exception as exc:
+            raise map_engine_error(exc, context="Exporting a report as PDF")
+
+    # ---------- formulas ----------
+
+    @staticmethod
+    def _typeset(markdown: str) -> Tuple[str, Tuple[MathFormula, ...]]:
+        """
+        `markdown` with every formula (the one rule the PDF and the web page use: math_text.find_math) replaced by
+        an `izvoria-math://N` image, and the formulas typeset to SVG in black -- the report widget tints them to
+        the theme's text colour, so light and dark need no second rendering. A formula that cannot be typeset
+        stays visible as code. Citation links are untouched.
+        """
+        modules = _import_engine()
+        found = modules["math_text"].find_math(markdown)
+        if not found:
+            return "", ()
+        formulas: List[MathFormula] = []
+        parts: List[str] = []
+        position = 0
+        for start, end, span in found:
+            parts.append(markdown[position:start])
+            latex = " ".join(span.latex.split())
+            try:
+                rendered = modules["math_render"].render(latex, 13.0, span.display, color="#000000")
+            except Exception as exc:
+                logger.debug(f"Formula left as text: {exc}")
+                parts.append(f"`{latex}`")
+                position = end
+                continue
+            index = len(formulas)
+            formulas.append(MathFormula(index=index, latex=latex, svg=rendered.svg, display=span.display))
+            line_start = markdown.rfind("\n", 0, start) + 1
+            line_end = markdown.find("\n", end)
+            line_end = len(markdown) if line_end == -1 else line_end
+            alone = not markdown[line_start:start].strip() and not markdown[end:line_end].strip()
+            image = f"![formula](izvoria-math://{index})"
+            parts.append(f"\n\n{image}\n\n" if span.display and alone else image)
+            position = end
+        parts.append(markdown[position:])
+        return "".join(parts), tuple(formulas)
 
     # ---------- mapping ----------
 

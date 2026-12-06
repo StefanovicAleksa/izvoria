@@ -250,6 +250,7 @@ class ChatView(QWidget):
         row = MessageRow(message)
         row.reviewRequested.connect(self._on_review)
         row.openRequested.connect(self._on_open)
+        row.citationFocused.connect(lambda card: self._scroll.ensureWidgetVisible(card, 0, 40))
         self._insert(row)
 
         if message.role is MessageRole.ASSISTANT:

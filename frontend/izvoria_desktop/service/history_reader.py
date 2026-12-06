@@ -31,6 +31,9 @@ HISTORY_CALLS = {
     "list_reports": "Listing reports",
     "load_report": "Loading a report",
     "load_report_plan": "Reopening a research plan",
+    "list_library": "Listing the library",
+    "rename_report": "Renaming a report",
+    "export_report_pdf": "Exporting a report as PDF",
 }
 
 
