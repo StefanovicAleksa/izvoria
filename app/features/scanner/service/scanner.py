@@ -25,6 +25,12 @@ class FileScanner(IScanner):
         if not target_path.exists():
             raise exc.ScanPathNotFound(f"Root directory not found: {target_path}")
 
+        # A batch of one file arrives here as a plain path (ScanPhase sends a str to scan(), a list to
+        # scan_paths()); os.walk on a file raises NotADirectoryError through onerror.
+        if not target_path.is_dir():
+            yield from self._single_file(target_path)
+            return
+
         # Helper to force os.walk to raise errors immediately
         def _raise_error(e: OSError):
             raise e

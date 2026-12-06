@@ -140,6 +140,21 @@ class TestScanPaths:
         script.write_bytes(b"x")
         assert list(scanner.scan_paths([str(script)])) == []
 
+    def test_scan_given_one_file_yields_that_file(self, scanner, tmp_path):
+        """A one-file desktop batch reaches scan() as a single path, not a folder."""
+        book = tmp_path / "Mind Over Markets.pdf"
+        book.write_bytes(b"%PDF")
+
+        found = list(scanner.scan(str(book)))
+
+        assert [(f.file_name, f.extension, f.size_bytes) for f in found] == [("Mind Over Markets.pdf", ".pdf", 4)]
+        assert found[0].path == book.resolve()
+
+    def test_scan_given_one_unsupported_file_yields_nothing(self, scanner, tmp_path):
+        script = tmp_path / "run.py"
+        script.write_bytes(b"x")
+        assert list(scanner.scan(str(script))) == []
+
     def test_a_missing_path_fails_the_scan(self, scanner, tmp_path):
         with pytest.raises(exc.ScanPathNotFound):
             list(scanner.scan_paths([str(tmp_path / "ghost.mp4")]))
