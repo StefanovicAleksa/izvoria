@@ -32,6 +32,8 @@ class NeMoDiarizationAdapter(IDiarizationModelAdapter):
         """
         # noinspection PyPackageRequirements
         from nemo.collections.asr.models import ClusteringDiarizer
+        from app.features.diarization.data import nemo_memory_patch
+        nemo_memory_patch.install()
         return ClusteringDiarizer(cfg=cfg)
 
     def load(self, manifest: ModelManifest) -> LoadedModel:
