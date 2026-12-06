@@ -405,3 +405,35 @@ class TestHistory:
         view.savedReportRequested.connect(emitted.append)
         view._on_history_chosen(other)
         assert emitted == []
+
+
+class TestRenameAndFormulas:
+    def test_a_confirmed_rename_updates_the_open_report(self, qt_app):
+        import uuid as _uuid
+        from izvoria_desktop.domain.entities import ReportDocument, ReportRef
+        from izvoria_desktop.domain.enums import ReportRunStatus
+        from izvoria_desktop.ui.views.report_view import ReportView
+
+        view = ReportView()
+        report_id = _uuid.uuid4()
+        view.show_report(ReportDocument(report_id=report_id, topic="Rates", markdown="# Rates", status=ReportRunStatus.COMPLETED))
+        view.show_renamed(ReportRef(report_id=report_id, topic="Rates", status=ReportRunStatus.COMPLETED,
+                                    title="Rates, revisited"))
+        assert view._document.title == "Rates, revisited"
+        assert "Rates, revisited" in view._summary.text()
+        view.deleteLater()
+
+    def test_a_typeset_formula_is_shown_as_an_image(self, qt_app):
+        import uuid as _uuid
+        from izvoria_desktop.domain.entities import MathFormula, ReportDocument
+        from izvoria_desktop.domain.enums import ReportRunStatus
+        from izvoria_desktop.ui.widgets.report_document import ReportDocumentView
+
+        svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10" viewBox="0 0 20 10">'
+               b'<rect width="20" height="10"/></svg>')
+        widget = ReportDocumentView()
+        widget.show_report(ReportDocument(
+            report_id=_uuid.uuid4(), topic="t", markdown="x $a$", status=ReportRunStatus.COMPLETED,
+            display_markdown="x ![formula](izvoria-math://0)", formulas=(MathFormula(0, "a", svg),)))
+        assert "izvoria-math://0" in widget.toHtml()
+        widget.deleteLater()

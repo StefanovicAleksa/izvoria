@@ -68,6 +68,20 @@ class BackgroundModelWorker:
 
         future.add_done_callback(_release_when_loaded)
 
+    def wait_for_preloads(self, timeout: float = 300.0) -> bool:
+        """
+        Blocks until every preload submitted so far has finished (loaded, failed or been cancelled). The executor
+        has one worker and runs tasks in order, so a no-op submitted now completes only after all earlier ones.
+        A stopped batch calls this before evicting everything, so an orphaned preload that is still loading can't
+        land in VRAM after release_all and collide with the next batch's loads. Returns False on timeout.
+        """
+        try:
+            self._executor.submit(lambda: None).result(timeout=timeout)
+            return True
+        except concurrent.futures.TimeoutError:
+            logger.warning(f"Preloads still running after {timeout:.0f} s; continuing without them.")
+            return False
+
     def release_all(self) -> None:
         self._orchestrator.release_all({})
 

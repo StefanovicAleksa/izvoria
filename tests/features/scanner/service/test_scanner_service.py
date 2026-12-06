@@ -112,3 +112,34 @@ class TestScannerSkipsIzvoriaOutput:
         monkeypatch.setenv("ONYX_STORAGE_PATH", str(storage))
 
         assert list(FileScanner().scan(storage / "2026")) == []
+
+
+class TestScanPaths:
+    """A mix of files and folders, as a desktop drop or file pick gives it."""
+
+    @pytest.fixture
+    def scanner(self):
+        return FileScanner()
+
+    def test_files_and_folders_mixed_without_duplicates(self, scanner, tmp_path):
+        folder = tmp_path / "course" / "day1"
+        folder.mkdir(parents=True)
+        (folder / "s1.mp4").write_bytes(b"v")
+        (folder / "notes.pdf").write_bytes(b"d")
+        (folder / "script.py").write_bytes(b"x")
+        single = tmp_path / "extra.mp4"
+        single.write_bytes(b"v")
+
+        found = sorted(f.file_name for f in scanner.scan_paths([str(tmp_path / "course"), str(single),
+                                                                 str(folder / "s1.mp4")]))
+
+        assert found == ["extra.mp4", "notes.pdf", "s1.mp4"]
+
+    def test_an_unsupported_file_is_left_out(self, scanner, tmp_path):
+        script = tmp_path / "run.py"
+        script.write_bytes(b"x")
+        assert list(scanner.scan_paths([str(script)])) == []
+
+    def test_a_missing_path_fails_the_scan(self, scanner, tmp_path):
+        with pytest.raises(exc.ScanPathNotFound):
+            list(scanner.scan_paths([str(tmp_path / "ghost.mp4")]))

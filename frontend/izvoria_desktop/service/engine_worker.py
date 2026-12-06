@@ -16,7 +16,7 @@ from typing import List, Optional
 
 from PySide6.QtCore import QObject, Signal, Slot
 
-from izvoria_desktop.domain.entities import ProgressTick
+from izvoria_desktop.domain.entities import IngestBatchSpec, ProgressTick
 from izvoria_desktop.domain.enums import ChatMode, IngestMode, SearchMode
 from izvoria_desktop.domain.interfaces import IEngineGateway, IYouTubeLinks
 from izvoria_desktop.exceptions.base import DesktopError
@@ -46,6 +46,8 @@ class EngineWorker(QObject):
     progressed = Signal(object)          # ProgressTick
     failed = Signal(int, str, object)    # request_id, user_message, DesktopError
     engineStopped = Signal(int)            # request_id: the engine is down, the thread keeps running
+    profileReady = Signal(int, object)     # request_id, LibrarySource (the saved title and topic)
+    sourceDeleted = Signal(int, object)    # request_id, source_id
     finished = Signal()
 
     def __init__(self, gateway: IEngineGateway, links: Optional[IYouTubeLinks] = None):
@@ -134,22 +136,49 @@ class EngineWorker(QObject):
         Downloads the picked YouTube videos, then ingests their folder as a Video batch. Videos that could not be
         downloaded are listed with the files that could not be added, as the web version's report lists them.
         """
+        self.run_ingest_batch(request_id, IngestBatchSpec(targets=(), mode=IngestMode.VIDEO, language=language,
+                                                          videos=tuple(videos)))
+
+    @Slot(int, object)
+    def run_ingest_batch(self, request_id: int, spec: IngestBatchSpec) -> None:
+        """
+        One queued batch. YouTube videos are downloaded first and ingested from their folder. A stopped batch comes
+        back through ingestReady with `stopped=True`: the user stopping is not a failure.
+        """
         try:
-            if self._links is None:
-                raise RuntimeError("YouTube links are not available on this machine.")
-            fetched = self._links.download(videos, self._emit_progress)
-            summary = self._gateway.ingest(fetched.folder, IngestMode.VIDEO, language)
+            missing = ()
+            if spec.videos:
+                if self._links is None:
+                    raise RuntimeError("YouTube links are not available on this machine.")
+                fetched = self._links.download(list(spec.videos), self._emit_progress)
+                spec = replace(spec, targets=(fetched.folder,), videos=())
+                missing = fetched.errors
+            summary = self._gateway.ingest_batch(spec)
             self._emit_language()
-            missing = len(fetched.errors)
-            self.ingestReady.emit(request_id, replace(
-                summary,
-                scanned=summary.scanned + missing,
-                failed=summary.failed + missing,
-                errors=tuple(sorted(summary.errors + fetched.errors)),
-            ))
+            if missing:
+                summary = replace(summary, scanned=summary.scanned + len(missing),
+                                  files_of_kind=summary.files + len(missing),
+                                  failed=summary.failed + len(missing),
+                                  errors=tuple(sorted(summary.errors + tuple(missing))))
+            self.ingestReady.emit(request_id, summary)
         except Exception as exc:
             self._emit_language()
-            self._fail(request_id, exc, "YouTube ingestion")
+            self._fail(request_id, exc, "Ingestion")
+
+    @Slot(int, object, str, str)
+    def run_edit_profile(self, request_id: int, source_id: uuid.UUID, title: str, topic: str) -> None:
+        try:
+            self.profileReady.emit(request_id, self._gateway.edit_source_profile(source_id, title, topic))
+        except Exception as exc:
+            self._fail(request_id, exc, "Saving a title and topic")
+
+    @Slot(int, object)
+    def run_delete_source(self, request_id: int, source_id: uuid.UUID) -> None:
+        try:
+            self._gateway.delete_source(source_id)
+            self.sourceDeleted.emit(request_id, source_id)
+        except Exception as exc:
+            self._fail(request_id, exc, "Deleting a file")
 
     @Slot(int, str)
     def run_switch_language(self, request_id: int, code: str) -> None:

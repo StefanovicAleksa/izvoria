@@ -87,3 +87,19 @@ class JobProgressState(str, Enum):
     STARTED = "started"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"   # a stopped batch's remaining jobs, refused before they started
+
+
+class BatchStatus(str, Enum):
+    """Where an ingestion batch is in the desktop's queue."""
+    WAITING = "waiting"       # queued behind another batch
+    RUNNING = "running"
+    STOPPING = "stopping"     # stop asked; the current per-file job is finishing
+    DONE = "done"
+    STOPPED = "stopped"       # stopped by the user; unfinished files were removed again
+    FAILED = "failed"
+    CANCELLED = "cancelled"   # removed from the queue before it started
+
+    @property
+    def is_finished(self) -> bool:
+        return self in (BatchStatus.DONE, BatchStatus.STOPPED, BatchStatus.FAILED, BatchStatus.CANCELLED)

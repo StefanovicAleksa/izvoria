@@ -19,8 +19,9 @@ from app.features.transcription.utils.error_mapper import map_transcription_erro
 logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
-# Whisper judges language from one 30 s window, so that much speech is all the language guard needs
+# Whisper judges language from one 30 s window; the guard averages a few of them, spread over the file's speech
 LANGUAGE_DETECTION_SEC = 30
+LANGUAGE_DETECTION_WINDOWS = 3
 
 # Speech separated by at most this much silence is transcribed as one span
 MERGE_GAP_SEC = 2.0
@@ -307,25 +308,25 @@ class FasterWhisperAdapter(ITranscriptionAdapter):
         return [self._to_domain_segment(segment, offset_sec=start) for segment in segments]
 
     def detect_language(self, model: LoadedModel, audio_path: str, vad_map: VadMap) -> Optional[Tuple[str, float]]:
+        """
+        Whisper's language guess, from speech only (silence and music between VAD segments would dilute it), judged on
+        up to LANGUAGE_DETECTION_WINDOWS 30 s windows spread over the file and averaged per language. One window from
+        the start alone misled the guard on recorded live sessions: their first minute is room chatter and a mumbled
+        microphone check, which Whisper took for Welsh at 0.51 on two English trading sessions.
+        """
         try:
             waveform_1d = self._load_waveform(audio_path)
-            speech = []
-            collected = 0
-            for segment in vad_map.segments:
-                clip = waveform_1d[int(segment.start_sec * SAMPLE_RATE):int(segment.end_sec * SAMPLE_RATE)]
-                speech.append(clip)
-                collected += len(clip)
-                if collected >= LANGUAGE_DETECTION_SEC * SAMPLE_RATE:
-                    break
-            if collected == 0:
+            windows = _speech_windows(waveform_1d, vad_map.segments)
+            if not windows:
                 return None
 
-            # Speech only: silence and music between VAD segments would dilute Whisper's language ID
-            language, probability, _ = model.model_instance.detect_language(
-                audio=np.concatenate(speech)[:LANGUAGE_DETECTION_SEC * SAMPLE_RATE],
-                language_detection_segments=1
-            )
-            return language, float(probability)
+            totals: dict = {}
+            for window in windows:
+                _, _, all_probs = model.model_instance.detect_language(audio=window, language_detection_segments=1)
+                for language, probability in all_probs:
+                    totals[language] = totals.get(language, 0.0) + float(probability)
+            language = max(totals, key=totals.get)
+            return language, totals[language] / len(windows)
         except Exception as e:
             raise map_transcription_error(e) from e
 
@@ -369,3 +370,44 @@ class FasterWhisperAdapter(ITranscriptionAdapter):
             avg_logprob=getattr(segment, "avg_logprob", None),
             compression_ratio=getattr(segment, "compression_ratio", None)
         )
+
+
+def _speech_windows(waveform_1d: Any, segments: List[VadSegment]) -> List[Any]:
+    """
+    Up to LANGUAGE_DETECTION_WINDOWS windows of LANGUAGE_DETECTION_SEC of speech, evenly spaced along the speech
+    timeline (the start, the middle, the end); one shorter window when the file holds less speech than that.
+    """
+    spans = []
+    for segment in segments:
+        start = max(0, int(segment.start_sec * SAMPLE_RATE))
+        end = min(len(waveform_1d), int(segment.end_sec * SAMPLE_RATE))
+        if end > start:
+            spans.append((start, end))
+    speech = sum(end - start for start, end in spans)
+    if speech == 0:
+        return []
+
+    size = LANGUAGE_DETECTION_SEC * SAMPLE_RATE
+    if speech <= size:
+        offsets = [0]
+    else:
+        count = min(LANGUAGE_DETECTION_WINDOWS, speech // size)
+        last = speech - size
+        offsets = sorted({round(last * i / (count - 1)) for i in range(count)}) if count > 1 else [0]
+
+    windows = []
+    for offset in offsets:
+        pieces, skip, wanted = [], offset, min(size, speech)
+        for start, end in spans:
+            length = end - start
+            if skip >= length:
+                skip -= length
+                continue
+            take = min(length - skip, wanted)
+            pieces.append(waveform_1d[start + skip:start + skip + take])
+            wanted -= take
+            skip = 0
+            if wanted == 0:
+                break
+        windows.append(np.concatenate(pieces))
+    return windows

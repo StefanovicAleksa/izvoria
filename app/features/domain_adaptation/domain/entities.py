@@ -2,7 +2,7 @@
 # Path: app/features/domain_adaptation/domain/entities.py
 
 import uuid
-from typing import List
+from typing import List, Optional
 from datetime import datetime, timezone
 from pydantic import BaseModel, Field, ConfigDict
 
@@ -31,3 +31,13 @@ class DomainGlossary(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     model_config = ConfigDict(from_attributes=True)
+
+class GlossaryChoice(BaseModel):
+    """
+    The glossary one ingestion batch uses: `industry` names `<root>/<language>/<industry lower>.json`; `root` is the
+    glossary base directory (None = the shipped data/glossaries). GENERAL needs no file.
+    """
+    industry: str
+    root: Optional[str] = None
+
+    model_config = ConfigDict(frozen=True)

@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from typing import Generator
+from typing import Generator, Iterable, Union
 
 from app.features.scanner.domain.interfaces import IScanner
 from app.features.scanner.domain.entities import ScannedFile
@@ -66,3 +66,35 @@ class FileScanner(IScanner):
         except Exception as e:
             # Now this block will actually catch the PermissionError raised by _raise_error
             raise map_scanner_error(e, context=str(target_path)) from e
+
+    def scan_paths(self, paths: Iterable[Union[str, Path]]) -> Generator[ScannedFile, None, None]:
+        """
+        Scans a mix of files and folders: a folder is walked as scan() walks it, a file is taken when its
+        extension is supported and it is not Izvoria's own output. A file reached twice (listed, and inside a
+        listed folder) is yielded once. A path that does not exist fails the scan, like a missing root.
+        """
+        seen = set()
+        for raw in paths:
+            target = Path(raw).resolve()
+            if target.is_dir():
+                found = self.scan(target)
+            elif target.is_file():
+                found = self._single_file(target)
+            else:
+                raise exc.ScanPathNotFound(f"Path not found: {target}")
+            for scanned in found:
+                key = str(Path(scanned.path).resolve())
+                if key not in seen:
+                    seen.add(key)
+                    yield scanned
+
+    @staticmethod
+    def _single_file(file_path: Path) -> Generator[ScannedFile, None, None]:
+        if not is_extension_allowed(file_path) or is_onyx_output(file_path.parent):
+            return
+        try:
+            stat = file_path.stat()
+        except OSError:
+            return
+        yield ScannedFile(path=file_path, file_name=file_path.name, extension=file_path.suffix.lower(),
+                          size_bytes=stat.st_size)

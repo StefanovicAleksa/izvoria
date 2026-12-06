@@ -1,5 +1,8 @@
 # Path: app/orchestration/service/pipelines/batch_image_pipeline.py
 
+from typing import Optional, Sequence, Union
+from app.core.jobs.domain.entities import CancellationToken
+from app.orchestration.exceptions.workflow import IngestionCancelled
 import logging
 import uuid
 from pathlib import Path
@@ -60,14 +63,31 @@ class BatchImagePipeline:
                 logger.error(f"Failed to discard pending preload for {type(phase).__name__}: {e}")
 
     def process_directory(self, target_directory: str) -> Dict[PipelinePhase, PhaseBatchResult]:
+        """The whole batch from one folder; see process()."""
+        return self.process(target_directory)
+
+    def _checkpoint(self, pipeline_results: Dict[PipelinePhase, PhaseBatchResult]) -> None:
+        """
+        Stops the batch between phases once its cancel token is set. Raised inside the try, so the finally
+        discards any preload already fired, exactly as an exception would (no orphaned preload can wedge the
+        next acquire). Per-file jobs already refuse to start once the token is set (JobManager.cancellation).
+        """
+        token = getattr(self, "_cancel_token", None)
+        if token is not None and token.is_cancelled:
+            raise IngestionCancelled("Ingestion was stopped.", partial_results=dict(pipeline_results))
+
+    def process(self, targets: Union[str, Sequence[str]],
+                cancel_token: Optional[CancellationToken] = None) -> Dict[PipelinePhase, PhaseBatchResult]:
         pipeline_results: Dict[PipelinePhase, PhaseBatchResult] = {}
+        target_directory = targets if isinstance(targets, str) else "; ".join(str(t) for t in targets)
+        self._cancel_token = cancel_token
         logger.info(f"========== Starting Izvoria Image Batch Pipeline for [{target_directory}] ==========")
 
         try:
             # ==========================================
             # DIRECTORY SCAN
             # ==========================================
-            scan_result = self._scan_phase.execute(target_directory)
+            scan_result = self._scan_phase.execute(targets)
             pipeline_results[PipelinePhase.SCAN] = scan_result
             if scan_result.status == PhaseStatus.FAILED:
                 raise WorkflowStateError(f"Pipeline halted: Scan phase failed. Errors: {scan_result.errors}")
@@ -82,7 +102,9 @@ class BatchImagePipeline:
             # ==========================================
             # INGESTION (CPU / DISK) -- the VLM loads meanwhile
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._description_phase.preload_model()
+            self._checkpoint(pipeline_results)
             ingest_result = self._ingest_phase.execute(image_paths, SourceType.IMAGE)
             pipeline_results[PipelinePhase.INGEST] = ingest_result
             if ingest_result.status == PhaseStatus.FAILED:
@@ -99,6 +121,7 @@ class BatchImagePipeline:
             # ==========================================
             # DESCRIPTION (GPU BOUND: VLM, plus CPU OCR)
             # ==========================================
+            self._checkpoint(pipeline_results)
             description_result = self._description_phase.execute(image_source_ids)
             pipeline_results[PipelinePhase.IMAGE_DESCRIPTION] = description_result
 
@@ -110,8 +133,10 @@ class BatchImagePipeline:
             # ==========================================
             # CONTEXT UNIFICATION (CPU BOUND / NO-VRAM)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._rag_indexing_phase.preload_model()
 
+            self._checkpoint(pipeline_results)
             unification_result = self._context_unification_phase.execute(successful_description_items)
             pipeline_results[PipelinePhase.CONTEXT_UNIFICATION] = unification_result
 
@@ -123,12 +148,15 @@ class BatchImagePipeline:
             # ==========================================
             # RAG INDEXING (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             rag_indexing_result = self._rag_indexing_phase.execute(successful_unification_items)
             pipeline_results[PipelinePhase.RAG_INDEXING] = rag_indexing_result
 
             logger.info(f"========== Image Pipeline Completed for Batch [{target_directory}] ==========")
             return pipeline_results
 
+        except IngestionCancelled:
+            raise
         except WorkflowStateError as e:
             logger.error(f"Workflow State Error: {e}")
             raise e
@@ -136,4 +164,5 @@ class BatchImagePipeline:
             logger.error(f"Critical Pipeline Crash: {e}")
             raise WorkflowExecutionError(f"Critical Pipeline Crash: {str(e)}", original_exception=e) from e
         finally:
+            self._cancel_token = None
             self._discard_pending_preloads()

@@ -18,7 +18,8 @@ import logging
 import re
 from typing import Optional
 
-from PySide6.QtCore import QUrl, Signal
+from PySide6.QtCore import QByteArray, QRectF, QSize, QUrl, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QTextDocument
 from PySide6.QtWidgets import QTextBrowser, QWidget
 
 from izvoria_desktop.domain.entities import Evidence, ReportDocument
@@ -26,6 +27,30 @@ from izvoria_desktop.domain.entities import Evidence, ReportDocument
 logger = logging.getLogger(__name__)
 
 _DOC_URL = re.compile(r"^izvoria://doc/(\d+)$")
+_MATH_URL = re.compile(r"^izvoria-math://(\d+)$")
+
+
+def typeset_image(svg: bytes, color: QColor, scale: float = 1.0) -> Optional[QImage]:
+    """
+    A formula's SVG (drawn in black) painted into an image in `color`, so one rendering serves the light and the
+    dark theme. Rendered at twice the size and shown at half for a crisp HiDPI result.
+    """
+    from PySide6.QtSvg import QSvgRenderer
+    renderer = QSvgRenderer(QByteArray(svg))
+    if not renderer.isValid():
+        return None
+    size = renderer.defaultSize()
+    ratio = 2.0
+    width, height = max(1, int(size.width() * scale * ratio)), max(1, int(size.height() * scale * ratio))
+    image = QImage(QSize(width, height), QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    renderer.render(painter, QRectF(0, 0, width, height))
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(image.rect(), color)
+    painter.end()
+    image.setDevicePixelRatio(ratio)
+    return image
 
 
 class ReportDocumentView(QTextBrowser):
@@ -54,19 +79,51 @@ class ReportDocumentView(QTextBrowser):
         if self._report is None:
             return
         position = self.verticalScrollBar().value()
-        self.setMarkdown(self._report.markdown)
+        self._render()
         self.verticalScrollBar().setValue(position)
 
     def show_report(self, report: ReportDocument) -> None:
         self._report = report
-        self.setMarkdown(report.markdown)
+        self._render()
         self.verticalScrollBar().setValue(0)
+
+    def _render(self) -> None:
+        """
+        The report with its formulas typeset (gateway: `display_markdown` + `formulas`), or its plain Markdown when
+        it has none. Images are registered as document resources, tinted to the theme's text colour.
+        """
+        report = self._report
+        if report is None:
+            return
+        if not (report.display_markdown and report.formulas):
+            self.setMarkdown(report.markdown)
+            return
+        document = self.document()
+        color = self.palette().color(QPalette.ColorRole.Text)
+        for formula in report.formulas:
+            image = typeset_image(formula.svg, color)
+            if image is not None:
+                document.addResource(QTextDocument.ResourceType.ImageResource,
+                                     QUrl(f"izvoria-math://{formula.index}"), image)
+        self.setMarkdown(report.display_markdown)
 
     def clear_report(self) -> None:
         self._report = None
         self.setMarkdown("")
 
     # ---------- events ----------
+
+    def loadResource(self, kind: int, url: QUrl):
+        """A formula re-typeset if Qt asks for one that was not registered (e.g. after a document reset)."""
+        match = _MATH_URL.match(url.toString())
+        if match is not None and self._report is not None:
+            index = int(match.group(1))
+            formula = next((f for f in self._report.formulas if f.index == index), None)
+            if formula is not None:
+                image = typeset_image(formula.svg, self.palette().color(QPalette.ColorRole.Text))
+                if image is not None:
+                    return image
+        return super().loadResource(kind, url)
 
     def _on_anchor(self, url: QUrl) -> None:
         """

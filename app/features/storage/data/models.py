@@ -1,7 +1,7 @@
 # filename: app/features/storage/data/models.py
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import String, ForeignKey, Boolean, Integer, DateTime
+from sqlalchemy import BigInteger, String, ForeignKey, Boolean, Integer, DateTime
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing import Optional
@@ -15,7 +15,8 @@ class FileModel(Base):
 
     file_path: Mapped[str] = mapped_column(String, nullable=False)
     file_name: Mapped[str] = mapped_column(String, nullable=False)
-    file_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    # BIGINT: a long 1080p recording is several GiB, past INTEGER's 2 GiB (migration 0008)
+    file_size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     mime_type: Mapped[str] = mapped_column(String, nullable=True)
     file_metadata: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default='{}')
 

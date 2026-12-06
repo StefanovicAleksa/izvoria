@@ -49,11 +49,11 @@ def window(qt_app, stub_gateway):
 
 
 class TestMainWindowSmoke:
-    def test_it_constructs_and_shows_with_four_views(self, window):
+    def test_it_constructs_and_shows_with_five_views(self, window):
         window.show()
         # Chat, Search, Ingest, Report. The nav button id IS the stack index, so this count and the
         # label tuple in _sidebar() must stay in step.
-        assert window._views.count() == 4
+        assert window._views.count() == 5
         assert window.windowTitle().startswith("Izvoria")
 
     def test_every_signal_connection_is_valid(self, window):
@@ -178,7 +178,7 @@ class TestThemes:
             window = MainWindow(bridge, LogRelay(), stub_mode=True)
             window.show()
             pump(100)
-            assert window._views.count() == 4
+            assert window._views.count() == 5
             bridge.stop(timeout_ms=5000)
             window.deleteLater()
         finally:

@@ -50,6 +50,14 @@ def main(argv: list) -> int:
         choices=("dark", "light"),
         help="light or dark. Default: the mode last picked in the app, else $ONYX_MODE, else dark",
     )
+    parser.add_argument(
+        "--enqueue",
+        action="append",
+        default=[],
+        metavar="KIND[:LANG]:PATH",
+        help="queue a batch once the appliance is up (repeatable), e.g. video:en:/media/course. "
+             "Starts the appliance. Video and Audio use the glossary last picked for the language",
+    )
     args, qt_args = parser.parse_known_args(argv[1:])
 
     if args.env:
@@ -60,7 +68,8 @@ def main(argv: list) -> int:
     from izvoria_desktop.service.desktop_app import apply_runtime_environment, run
 
     apply_runtime_environment(PROJECT_ROOT)
-    return run([argv[0]] + qt_args, stub=args.stub, autostart=args.autostart, mode=args.mode)
+    return run([argv[0]] + qt_args, stub=args.stub, autostart=args.autostart, mode=args.mode,
+               enqueue=args.enqueue)
 
 
 if __name__ == "__main__":

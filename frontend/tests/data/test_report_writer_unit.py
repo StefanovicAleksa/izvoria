@@ -132,3 +132,18 @@ class TestDefaultSavePath:
         assert path.is_absolute()
         assert path.name == "chain-of-custody.md"
         assert str(path).startswith(str(Path.home()))
+
+
+class TestSavePdf:
+    def test_the_bytes_are_written_whole(self, tmp_path):
+        from izvoria_desktop.data.report_writer import save_pdf
+        target = tmp_path / "out" / "report.pdf"
+        assert save_pdf(b"%PDF-1.4 body", str(target)) is None
+        assert target.read_bytes() == b"%PDF-1.4 body"
+        assert not list(target.parent.glob(".report-*"))
+
+    def test_a_failure_is_explained_not_raised(self, tmp_path):
+        from izvoria_desktop.data.report_writer import save_pdf
+        blocker = tmp_path / "file"
+        blocker.write_text("")
+        assert save_pdf(b"x", str(blocker / "report.pdf"))

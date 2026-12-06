@@ -35,6 +35,7 @@ class MessageBubble(QFrame):
 
     openRequested = Signal(object)     # Evidence
     reviewRequested = Signal(object)   # Evidence
+    citationFocused = Signal(object)   # EvidenceCard, so the chat scrolls it into view
 
     def __init__(self, message: ChatMessage, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -89,6 +90,8 @@ class MessageBubble(QFrame):
             card.openRequested.connect(self.openRequested)
             self._cards.append(card)
             layout.addWidget(card)
+        if self._cards:
+            self._render_body()   # now the citations that have a card can be links
 
         footer = self._footer()
         if footer is not None:
@@ -107,7 +110,10 @@ class MessageBubble(QFrame):
         """
         label = QLabel()
         label.setWordWrap(True)
-        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse
+                                      | Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        label.setOpenExternalLinks(False)
+        label.linkActivated.connect(self._on_citation)
         self._body_label = label
         self._render_body()
         return label
@@ -129,11 +135,33 @@ class MessageBubble(QFrame):
             )
             if doc_number is None:
                 parts.append(escaped.replace("\n", "<br>"))
+            elif self._card_for(doc_number) is not None:
+                # A citation is a link: clicking it shows that excerpt in the review panel, like its card
+                parts.append(
+                    f'<a href="izvoria://doc/{doc_number}" style="color:{theme.CITATION}; font-weight:600; '
+                    f'text-decoration:none;">{escaped}</a>'
+                )
             else:
                 parts.append(
                     f'<span style="color:{theme.CITATION}; font-weight:600;">{escaped}</span>'
                 )
         label.setText("".join(parts))
+
+    def _card_for(self, doc_number: int) -> Optional[EvidenceCard]:
+        return next((card for card in self._cards if card.evidence.doc_number == doc_number), None)
+
+    def _on_citation(self, href: str) -> None:
+        """`izvoria://doc/N`: the matching card is reviewed and given focus, so the eye lands on it."""
+        try:
+            doc_number = int(href.rsplit("/", 1)[-1])
+        except ValueError:
+            return
+        card = self._card_for(doc_number)
+        if card is None:
+            return
+        card.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.citationFocused.emit(card)
+        self.reviewRequested.emit(card.evidence)
 
     def _footer(self) -> Optional[QLabel]:
         message = self._message
@@ -162,6 +190,7 @@ class MessageRow(QWidget):
 
     openRequested = Signal(object)
     reviewRequested = Signal(object)
+    citationFocused = Signal(object)
 
     def __init__(self, message: ChatMessage, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -169,6 +198,7 @@ class MessageRow(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         bubble = MessageBubble(message)
+        bubble.citationFocused.connect(self.citationFocused)
         bubble.reviewRequested.connect(self.reviewRequested)
         bubble.openRequested.connect(self.openRequested)
 

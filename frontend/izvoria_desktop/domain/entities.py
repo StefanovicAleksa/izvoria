@@ -17,6 +17,8 @@ from typing import Optional, Tuple
 
 from izvoria_desktop.domain.enums import (
     ApplianceStatus,
+    BatchStatus,
+    IngestMode,
     JobProgressState,
     MediaKind,
     MessageRole,
@@ -195,6 +197,21 @@ class IngestionSummary:
     images_described: int = 0
     duration_seconds: float = 0.0
     errors: Tuple[Tuple[str, str], ...] = ()
+    # Files of the batch's own kind among those scanned, and the files of other kinds it left out, by kind
+    files_of_kind: Optional[int] = None
+    skipped_by_kind: Tuple[Tuple[str, int], ...] = ()
+    # Stopped by the user: the files that had not reached the index were removed again
+    stopped: bool = False
+    removed: int = 0
+
+    @property
+    def files(self) -> int:
+        """The batch's own files: what "Files" means on the report (not every file the folder held)."""
+        return self.scanned if self.files_of_kind is None else self.files_of_kind
+
+    @property
+    def skipped(self) -> int:
+        return sum(count for _, count in self.skipped_by_kind)
 
 
 @dataclass(frozen=True)
@@ -339,6 +356,10 @@ class ReportDocument:
     rounds_used: int = 1
     indexed_source_count: int = 0
     swept_source_count: int = 0
+    # What the view renders: `markdown` with each formula replaced by an `izvoria-math://N` image, and the
+    # typeset formulas. Empty when the report has no formula (or typesetting is unavailable): render `markdown`.
+    display_markdown: str = ""
+    formulas: Tuple["MathFormula", ...] = ()
 
     @property
     def display_title(self) -> str:
@@ -387,3 +408,67 @@ class LinkDownload:
     folder: str
     downloaded: int = 0
     errors: Tuple[Tuple[str, str], ...] = ()     # (file name, why it could not be downloaded)
+
+
+@dataclass(frozen=True)
+class LibrarySource:
+    """One ingested file, as the Library lists it: what it is, and the title and topic it is cited by."""
+    source_id: uuid.UUID
+    name: str
+    source_type: str
+    language: Optional[str] = None
+    created_at: Optional[datetime] = None
+    title: str = ""
+    topic: str = ""
+    indexed: bool = False     # has chunks in the index (a source without them was never finished)
+
+    @property
+    def display_title(self) -> str:
+        return self.title or self.name
+
+
+@dataclass(frozen=True)
+class GlossaryOption:
+    """
+    A glossary a Video or Audio batch can use. `key` is what the choice is remembered by; `industry` and `root` are
+    what the engine needs (root None = the shipped data/glossaries). `imported` marks one the user added.
+    """
+    key: str
+    name: str
+    industry: str
+    root: Optional[str] = None
+    imported: bool = False
+
+
+@dataclass(frozen=True)
+class IngestBatchSpec:
+    """
+    One batch as the user queued it: files and folders of one kind, in one language. `videos` are YouTube videos to
+    download first (then `targets` is empty). `glossary_key` names a GlossaryOption (Video and Audio only).
+    """
+    targets: Tuple[str, ...]
+    mode: IngestMode
+    language: str
+    glossary_key: Optional[str] = None
+    label: str = ""
+    videos: Tuple["YouTubeVideo", ...] = ()
+
+
+@dataclass(frozen=True)
+class QueuedBatch:
+    """A batch in the desktop's ingestion queue, with what became of it once finished."""
+    batch_id: int
+    spec: IngestBatchSpec
+    status: BatchStatus = BatchStatus.WAITING
+    position: int = 0                       # 1 = next to run; 0 when not waiting
+    summary: Optional[IngestionSummary] = None
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class MathFormula:
+    """A formula of a report, typeset to SVG for display. `index` is its `izvoria-math://N` resource number."""
+    index: int
+    latex: str
+    svg: bytes
+    display: bool = False

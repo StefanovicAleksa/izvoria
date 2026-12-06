@@ -489,12 +489,14 @@ class TestYouTubeLinks:
 
         assert link_bridge.start_link_ingest(videos, "sr") is not None
         assert link_bridge.is_ingesting is True
-        assert link_bridge.start_ingest("/tmp/media", IngestMode.AUDIO, "en") is None   # one job at a time
+        # One job at a time: a second batch waits in the queue behind the first
+        second = link_bridge.start_ingest("/tmp/media", IngestMode.AUDIO, "en")
+        assert [b.position for b in link_bridge.queued_batches if b.batch_id == second] == [1]
 
         (_rid, summary) = wait_for(link_bridge.ingestFinished, timeout_ms=15000)
 
         assert links.downloaded == [videos]
-        assert stub_gateway.ingested_languages == ["sr"]
+        assert stub_gateway.ingested_languages[0] == "sr"
         assert summary.target_path == "/tmp/izvoria-stub-youtube"
         assert phases[0] == "youtube_download" and "file_ingest" in phases
 
@@ -519,3 +521,104 @@ class TestLinkIngestSummary:
         [summary] = results
         assert (summary.scanned, summary.failed) == (4, 2)   # the stub's 3 files, 1 failed, + the download
         assert ("Lecture 2 [b].mp4", "could not be downloaded: Private video") in summary.errors
+
+
+class TestIngestQueueThroughTheBridge:
+    def _spec(self, target, mode=IngestMode.VIDEO):
+        from izvoria_desktop.domain.entities import IngestBatchSpec
+        return IngestBatchSpec(targets=(target,), mode=mode, language="en", label=target)
+
+    def test_queued_batches_run_in_order_one_after_another(self, bridge, stub_gateway):
+        bridge.boot()
+        wait_for(bridge.booted)
+        finished = []
+        bridge.batchFinished.connect(finished.append)
+
+        bridge.enqueue_ingest(self._spec("/a"))
+        bridge.enqueue_ingest(self._spec("/b", IngestMode.DOCUMENT))
+        wait_for(bridge.batchFinished, timeout_ms=10000)
+        if len(finished) < 2:
+            wait_for(bridge.batchFinished, timeout_ms=10000)
+
+        assert [b.spec.targets[0] for b in finished] == ["/a", "/b"]
+        assert [s.targets[0] for s in stub_gateway.ingested_batches] == ["/a", "/b"]
+        assert not bridge.has_queued_work
+
+    def test_a_batch_is_refused_while_the_appliance_is_down(self, bridge):
+        assert bridge.enqueue_ingest(self._spec("/a")) is None
+
+    def test_a_waiting_batch_can_be_cancelled_before_it_starts(self, bridge, stub_gateway):
+        bridge.boot()
+        wait_for(bridge.booted)
+        bridge.enqueue_ingest(self._spec("/a"))
+        waiting = bridge.enqueue_ingest(self._spec("/b"))
+
+        assert bridge.cancel_batch(waiting)
+        wait_for(bridge.batchFinished, timeout_ms=10000)
+
+        assert [s.targets[0] for s in stub_gateway.ingested_batches] == ["/a"]
+
+    def test_stop_reaches_the_gateway_directly_and_the_batch_reports_stopped(self, qt_app):
+        from izvoria_desktop.data.stub_gateway import StubEngineGateway
+        from izvoria_desktop.domain.enums import BatchStatus
+        slow = StubEngineGateway(latency_seconds=0.2)
+        bridge = EngineBridge(slow)
+        try:
+            bridge.boot()
+            wait_for(bridge.booted)
+            started = []
+            bridge.batchStarted.connect(started.append)
+            batch_id = bridge.enqueue_ingest(self._spec("/a"))
+            if not started:
+                wait_for(bridge.batchStarted)
+            assert bridge.stop_batch(batch_id)
+
+            (batch,) = wait_for(bridge.batchFinished, timeout_ms=10000)
+
+            assert batch.status is BatchStatus.STOPPED
+            assert batch.summary.stopped and batch.summary.removed == 3
+        finally:
+            bridge.stop(timeout_ms=5000)
+
+
+class TestLibraryAndReportsThroughTheBridge:
+    def test_the_library_is_listed_from_the_reader(self, bridge):
+        bridge.boot()
+        wait_for(bridge.booted)
+        bridge.list_library()
+        (items,) = wait_for(bridge.libraryListed)
+        assert len(items) == 3
+
+    def test_a_title_and_topic_are_saved_through_the_worker(self, bridge, stub_gateway):
+        bridge.boot()
+        wait_for(bridge.booted)
+        source = stub_gateway.list_library()[0]
+
+        bridge.edit_source_profile(source.source_id, "New title", "New topic")
+        (_rid, saved) = wait_for(bridge.profileSaved)
+
+        assert (saved.title, saved.topic) == ("New title", "New topic")
+
+    def test_a_file_is_deleted_through_the_worker(self, bridge, stub_gateway):
+        bridge.boot()
+        wait_for(bridge.booted)
+        source = stub_gateway.list_library()[0]
+
+        bridge.delete_source(source.source_id)
+        (_rid, deleted) = wait_for(bridge.sourceDeleted)
+
+        assert deleted == source.source_id
+        assert source.source_id not in [s.source_id for s in stub_gateway.list_library()]
+
+    def test_a_report_is_renamed_and_exported(self, bridge, stub_gateway):
+        bridge.boot()
+        wait_for(bridge.booted)
+        report_id = stub_gateway.list_reports()[0].report_id
+
+        bridge.rename_report(report_id, "  Quarterly   review ")
+        (ref,) = wait_for(bridge.reportRenamed)
+        assert ref.title == "Quarterly review"
+
+        bridge.export_report_pdf(report_id, "/tmp/x.pdf")
+        (destination, data) = wait_for(bridge.reportPdfReady)
+        assert destination == "/tmp/x.pdf" and data.startswith(b"%PDF")

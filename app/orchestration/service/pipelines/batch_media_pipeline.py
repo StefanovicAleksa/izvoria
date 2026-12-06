@@ -1,6 +1,9 @@
 # Canvas: batch_media_pipeline_v32
 # Path: app/orchestration/service/pipelines/batch_media_pipeline.py
 
+from typing import Optional, Sequence, Union
+from app.core.jobs.domain.entities import CancellationToken
+from app.orchestration.exceptions.workflow import IngestionCancelled
 import uuid
 import logging
 import concurrent.futures
@@ -110,16 +113,32 @@ class BatchMediaPipeline:
             except Exception as e:
                 logger.error(f"Failed to discard pending preload for {type(phase).__name__}: {e}")
 
-    def process_directory(self, target_directory: str, source_type: SourceType) -> Dict[
-        PipelinePhase, PhaseBatchResult]:
+    def process_directory(self, target_directory: str, source_type: SourceType) -> Dict[PipelinePhase, PhaseBatchResult]:
+        """The whole batch from one folder; see process()."""
+        return self.process(target_directory, source_type)
+
+    def _checkpoint(self, pipeline_results: Dict[PipelinePhase, PhaseBatchResult]) -> None:
+        """
+        Stops the batch between phases once its cancel token is set. Raised inside the try, so the finally
+        discards any preload already fired, exactly as an exception would (no orphaned preload can wedge the
+        next acquire). Per-file jobs already refuse to start once the token is set (JobManager.cancellation).
+        """
+        token = getattr(self, "_cancel_token", None)
+        if token is not None and token.is_cancelled:
+            raise IngestionCancelled("Ingestion was stopped.", partial_results=dict(pipeline_results))
+
+    def process(self, targets: Union[str, Sequence[str]], source_type: SourceType,
+                cancel_token: Optional[CancellationToken] = None) -> Dict[PipelinePhase, PhaseBatchResult]:
         pipeline_results: Dict[PipelinePhase, PhaseBatchResult] = {}
+        target_directory = targets if isinstance(targets, str) else "; ".join(str(t) for t in targets)
+        self._cancel_token = cancel_token
         logger.info(f"========== Starting Izvoria Batch Pipeline for [{target_directory}] ==========")
 
         try:
             # ==========================================
             # PHASE 1: DIRECTORY SCAN
             # ==========================================
-            scan_result = self._scan_phase.execute(target_directory)
+            scan_result = self._scan_phase.execute(targets)
             pipeline_results[PipelinePhase.SCAN] = scan_result
             if scan_result.status == PhaseStatus.FAILED:
                 raise WorkflowStateError(f"Pipeline halted: Scan phase failed. Errors: {scan_result.errors}")
@@ -130,6 +149,7 @@ class BatchMediaPipeline:
             # PHASE 2: INGESTION
             # ==========================================
             file_paths: List[str] = scan_result.items
+            self._checkpoint(pipeline_results)
             ingest_result = self._ingest_phase.execute(file_paths, source_type)
             pipeline_results[PipelinePhase.INGEST] = ingest_result
             if ingest_result.status == PhaseStatus.FAILED:
@@ -146,7 +166,9 @@ class BatchMediaPipeline:
             # ==========================================
             # PHASE 3: AUDIO EXTRACTION (CPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._vad_phase.preload_model()
+            self._checkpoint(pipeline_results)
             extraction_result = self._extract_audio.execute(video_source_ids)
             pipeline_results[PipelinePhase.AUDIO_EXTRACTION] = extraction_result
             if extraction_result.status == PhaseStatus.FAILED:
@@ -160,6 +182,7 @@ class BatchMediaPipeline:
             # ==========================================
             # PHASE 4: VOICE ACTIVITY DETECTION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             vad_result = self._vad_phase.execute(successful_extraction_items)
             pipeline_results[PipelinePhase.VAD] = vad_result
 
@@ -170,13 +193,16 @@ class BatchMediaPipeline:
             # ==========================================
             # PHASE 4.5: DOMAIN ADAPTATION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             domain_result = self._domain_adaptation_phase.execute(successful_vad_items)
             pipeline_results[PipelinePhase.DOMAIN_ADAPTATION] = domain_result
 
             # ==========================================
             # PHASE 5: TRANSCRIPTION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._transcribe_phase.preload_model()
+            self._checkpoint(pipeline_results)
             transcribe_result = self._transcribe_phase.execute(successful_vad_items)
             pipeline_results[PipelinePhase.TRANSCRIBE] = transcribe_result
 
@@ -187,6 +213,7 @@ class BatchMediaPipeline:
             # ==========================================
             # PHASE 5.5: HALLUCINATION CORRECTION (CPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             correction_result = self._hallucination_correction_phase.execute(successful_transcribe_items)
             pipeline_results[PipelinePhase.HALLUCINATION_CORRECTION] = correction_result
 
@@ -197,7 +224,9 @@ class BatchMediaPipeline:
             # ==========================================
             # PHASE 6: DIARIZATION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._diarize_phase.preload_model()
+            self._checkpoint(pipeline_results)
             diarize_result = self._diarize_phase.execute(successful_correction_items)
             pipeline_results[PipelinePhase.DIARIZE] = diarize_result
 
@@ -208,7 +237,9 @@ class BatchMediaPipeline:
             # ==========================================
             # PHASE 7: SENTENCE RECONSTRUCTION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._sentence_reconstruction_phase.preload_model()
+            self._checkpoint(pipeline_results)
             sentence_result = self._sentence_reconstruction_phase.execute(successful_diarize_items)
             pipeline_results[PipelinePhase.SENTENCE_RECONSTRUCTION] = sentence_result
 
@@ -219,7 +250,9 @@ class BatchMediaPipeline:
             # ==========================================
             # PHASE 8: DOMAIN PHONETIC CORRECTION (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._domain_phonetic_correction_phase.preload_model()
+            self._checkpoint(pipeline_results)
             phonetic_result = self._domain_phonetic_correction_phase.execute(
                 reconstruction_results=successful_sentence_items)
             pipeline_results[PipelinePhase.DOMAIN_PHONETIC_CORRECTION] = phonetic_result
@@ -231,7 +264,9 @@ class BatchMediaPipeline:
             # ==========================================
             # PHASE 9: CONTEXTUAL RETRIEVAL (GPU BOUND)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._contextual_retrieval_phase.preload_model()
+            self._checkpoint(pipeline_results)
             contextual_result = self._contextual_retrieval_phase.execute(successful_phonetic_items)
             pipeline_results[PipelinePhase.CONTEXTUAL_RETRIEVAL] = contextual_result
 
@@ -242,7 +277,9 @@ class BatchMediaPipeline:
             # ==========================================
             # CONDITIONAL VISUAL PIPELINE (PHASES 10-14)
             # ==========================================
+            self._checkpoint(pipeline_results)
             self._visual_cue_detection_phase.preload_model()
+            self._checkpoint(pipeline_results)
             visual_cue_result = self._visual_cue_detection_phase.execute(successful_contextual_items)
             pipeline_results[PipelinePhase.VISUAL_CUE_DETECTION] = visual_cue_result
 
@@ -251,7 +288,9 @@ class BatchMediaPipeline:
 
             if successful_cue_items:
                 # PHASE 11: FRAME EXTRACTION (CPU BOUND)
+                self._checkpoint(pipeline_results)
                 self._visual_analysis_phase.preload_model()
+                self._checkpoint(pipeline_results)
                 extraction_result = self._frame_extraction_phase.execute(successful_cue_items)
                 pipeline_results[PipelinePhase.FRAME_EXTRACTION] = extraction_result
 
@@ -260,7 +299,9 @@ class BatchMediaPipeline:
 
                 if successful_extraction_items_frames:
                     # PHASE 12: VISUAL ANALYSIS (GPU BOUND)
+                    self._checkpoint(pipeline_results)
                     self._visual_hallucination_correction_phase.preload_model()
+                    self._checkpoint(pipeline_results)
                     analysis_result = self._visual_analysis_phase.execute(successful_extraction_items_frames)
                     pipeline_results[PipelinePhase.VISUAL_ANALYSIS] = analysis_result
 
@@ -269,7 +310,9 @@ class BatchMediaPipeline:
 
                     if successful_analysis_items:
                         # PHASE 13: VISUAL HALLUCINATION CORRECTION (GPU BOUND)
+                        self._checkpoint(pipeline_results)
                         self._visual_context_synthesis_phase.preload_model()
+                        self._checkpoint(pipeline_results)
                         hallucination_result = self._visual_hallucination_correction_phase.execute(
                             successful_analysis_items)
                         pipeline_results[PipelinePhase.VISUAL_HALLUCINATION_CORRECTION] = hallucination_result
@@ -280,6 +323,7 @@ class BatchMediaPipeline:
 
                         if successful_hallucination_items:
                             # PHASE 14: VISUAL CONTEXT SYNTHESIS (GPU BOUND)
+                            self._checkpoint(pipeline_results)
                             synthesis_result = self._visual_context_synthesis_phase.execute(
                                 successful_hallucination_items)
                             pipeline_results[PipelinePhase.VISUAL_CONTEXT_SYNTHESIS] = synthesis_result
@@ -291,8 +335,10 @@ class BatchMediaPipeline:
             # skipped loading or loaded, with no phase left to release them; the embedder preload would wait behind
             # them for the rest of the run. Every phase before this point has already run, so this only releases those.
             self._discard_pending_preloads()
+            self._checkpoint(pipeline_results)
             self._rag_indexing_phase.preload_model()
 
+            self._checkpoint(pipeline_results)
             unification_result = self._context_unification_phase.execute(successful_contextual_items)
             pipeline_results[PipelinePhase.CONTEXT_UNIFICATION] = unification_result
 
@@ -322,6 +368,7 @@ class BatchMediaPipeline:
                 pipeline_results[PipelinePhase.CLIP_EXTRACTION] = clip_extraction_result
             else:
                 # No per-chunk clips (the hosted web version): a citation is cut from the original when opened
+                self._checkpoint(pipeline_results)
                 rag_indexing_result = self._rag_indexing_phase.execute(successful_unification_items)
                 pipeline_results[PipelinePhase.RAG_INDEXING] = rag_indexing_result
 
@@ -335,6 +382,8 @@ class BatchMediaPipeline:
             logger.info(f"========== Pipeline Completed for Batch [{target_directory}] ==========")
             return pipeline_results
 
+        except IngestionCancelled:
+            raise
         except WorkflowStateError as e:
             logger.error(f"Workflow State Error: {e}")
             raise e
@@ -342,4 +391,5 @@ class BatchMediaPipeline:
             logger.error(f"Critical Pipeline Crash: {e}")
             raise WorkflowExecutionError(f"Critical Pipeline Crash: {str(e)}", original_exception=e) from e
         finally:
+            self._cancel_token = None
             self._discard_pending_preloads()

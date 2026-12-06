@@ -98,3 +98,17 @@ class TestBackgroundModelWorker:
 
         mock_orchestrator.release_all.assert_called_once_with({})
         worker.shutdown()
+
+    def test_wait_for_preloads_returns_after_earlier_preloads_finish(self):
+        import threading
+        release = threading.Event()
+        mock_orchestrator = MagicMock()
+        mock_orchestrator.acquire_model.side_effect = lambda *a, **k: release.wait(5) and "Loaded"
+        worker = BackgroundModelWorker(mock_orchestrator)
+        future = worker.preload_model(MagicMock(), MagicMock())
+
+        assert worker.wait_for_preloads(timeout=0.2) is False
+        release.set()
+        assert worker.wait_for_preloads(timeout=5) is True
+        assert future.done()
+        worker.shutdown()

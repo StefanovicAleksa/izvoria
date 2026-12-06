@@ -1,4 +1,6 @@
 # filename: orchestration_service_phases_scan_phase_v2.py
+from typing import List, Sequence, Union
+
 from app.core.jobs.service.manager import JobManager
 from app.core.jobs.domain.entities import JobRequest
 from app.core.jobs.domain.enums import JobType
@@ -14,11 +16,14 @@ class ScanPhase:
         self._job_manager = job_manager
         self._scanner = scanner
 
-    def execute(self, target_directory: str) -> PhaseBatchResult:
+    def execute(self, targets: Union[str, Sequence[str]]) -> PhaseBatchResult:
         """
-        Phase 1: Scans the target directory for supported files.
+        Phase 1: Scans the target directory (or a list of files and folders) for supported files.
         Executes as a single systemic Job.
         """
+        single = isinstance(targets, str)
+        target_list: List[str] = [targets] if single else [str(t) for t in targets]
+        target_directory = targets if single else "; ".join(target_list)
         request = JobRequest(
             job_type=JobType.DIRECTORY_SCAN,
             input_params={"target_directory": target_directory}
@@ -28,7 +33,8 @@ class ScanPhase:
             scanned_paths = []  # Renamed to avoid shadowing outer scope
             try:
                 # Delegate to the pure domain scanner
-                for scanned_file in self._scanner.scan(target_directory):
+                scanned = (self._scanner.scan(targets) if single else self._scanner.scan_paths(target_list))
+                for scanned_file in scanned:
                     scanned_paths.append(str(scanned_file.path))
 
                 return {"total_found": len(scanned_paths), "file_paths": scanned_paths}

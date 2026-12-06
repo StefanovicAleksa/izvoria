@@ -19,11 +19,11 @@ from typing import List, Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton,
+    QComboBox, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QProgressBar, QPushButton,
     QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from izvoria_desktop.data.report_writer import default_save_path, save_markdown
+from izvoria_desktop.data.report_writer import default_pdf_path, default_save_path, save_markdown, save_pdf
 from izvoria_desktop.domain.entities import Evidence, ProgressTick, ReportDocument, ReportPlanDraft, ReportRef
 from izvoria_desktop.domain.enums import ReportMode, ReportRunStatus
 from izvoria_desktop.ui import theme
@@ -66,6 +66,8 @@ class ReportView(QWidget):
     savedReportRequested = Signal(object)     # report_id -> load it as it stands
     savedPlanRequested = Signal(object)       # report_id -> back to the approval step
     resumeRequested = Signal(object)          # report_id -> write the sections it left pending
+    renameRequested = Signal(object, str)     # report_id, new title ("" = show it by its request again)
+    pdfRequested = Signal(object, str)        # report_id, destination path
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -250,6 +252,16 @@ class ReportView(QWidget):
         self._resume.setVisible(False)
         self._resume.clicked.connect(self._on_resume)
         buttons.addWidget(self._resume)
+
+        self._rename = QPushButton()
+        tl.text(self._rename, "Rename…")
+        self._rename.clicked.connect(self._on_rename)
+        buttons.addWidget(self._rename)
+
+        self._save_pdf = QPushButton()
+        tl.text(self._save_pdf, "Save as PDF…")
+        self._save_pdf.clicked.connect(self._on_save_pdf)
+        buttons.addWidget(self._save_pdf)
 
         self._save = QPushButton()
         tl.text(self._save, "Save as Markdown…")
@@ -504,6 +516,44 @@ class ReportView(QWidget):
             return
 
         error = save_markdown(self._document, destination)
+        if error:
+            self.show_failure(error)
+        else:
+            tl.text(self._summary, "Saved to {path}", path=destination)
+
+    # ---------- rename and PDF ----------
+
+    def _on_rename(self) -> None:
+        if self._document is None:
+            return
+        title, accepted = QInputDialog.getText(
+            self, tr("Rename report"), tr("Title (leave empty to show the report by its request):"),
+            QLineEdit.EchoMode.Normal, self._document.title or "")
+        if not accepted:
+            return
+        self.renameRequested.emit(self._document.report_id, " ".join(title.split())[:120])
+
+    def show_renamed(self, ref: ReportRef) -> None:
+        """The bridge confirmed a new title: the open report and the history follow it."""
+        from dataclasses import replace
+        if self._document is not None and self._document.report_id == ref.report_id:
+            self._document = replace(self._document, title=ref.title)
+            tl.text(self._summary, "Renamed to {title}", title=ref.display_title)
+
+    def _on_save_pdf(self) -> None:
+        if self._document is None:
+            return
+        destination, _ = QFileDialog.getSaveFileName(
+            self, tr("Save report as PDF"), default_pdf_path(self._document), f"PDF (*.pdf);;{tr('All files')} (*)")
+        if not destination:
+            return
+        if not destination.lower().endswith(".pdf"):
+            destination += ".pdf"
+        tl.text(self._summary, "Typesetting the PDF…")
+        self.pdfRequested.emit(self._document.report_id, destination)
+
+    def write_pdf(self, destination: str, data: bytes) -> None:
+        error = save_pdf(data, destination)
         if error:
             self.show_failure(error)
         else:

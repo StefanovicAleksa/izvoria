@@ -150,7 +150,7 @@ class TestIzvoriaEngineUnit:
     def test_ingest_videos_happy_path(self, _, engine, mock_media_pipeline):
         engine.start()
 
-        mock_media_pipeline.process_directory.return_value = {
+        mock_media_pipeline.process.return_value = {
             PipelinePhase.SCAN: PhaseBatchResult(phase=PipelinePhase.SCAN, status=PhaseStatus.COMPLETED,
                                                  successful_count=1, items=[]),
             PipelinePhase.CLIP_EXTRACTION: PhaseBatchResult(phase=PipelinePhase.CLIP_EXTRACTION,
@@ -303,7 +303,7 @@ class TestIzvoriaEngineUnit:
     @patch('app.engine.service.izvoria_engine.db_manager')
     def test_ingestion_cleanup_releases_all_models(self, _, engine, mock_media_pipeline, mock_async_service):
         engine.start()
-        mock_media_pipeline.process_directory.return_value = {}
+        mock_media_pipeline.process.return_value = {}
 
         engine.ingest_videos("/dummy/path")
 
@@ -317,7 +317,7 @@ class TestIzvoriaEngineUnit:
     ):
         engine.start()
         released_before_run = []
-        mock_media_pipeline.process_directory.side_effect = \
+        mock_media_pipeline.process.side_effect = \
             lambda *a, **k: released_before_run.append(mock_async_service.release_all.call_count) or {}
 
         engine.ingest_videos("/dummy/path")
@@ -754,7 +754,7 @@ class TestIngestDocuments:
     def test_reports_page_counts_and_lists_documents_with_missing_text(self, _, engine, document_pipeline):
         engine.start()
         clean, scanned = uuid.uuid4(), uuid.uuid4()
-        document_pipeline.process_directory.return_value = {
+        document_pipeline.process.return_value = {
             PipelinePhase.SCAN: PhaseBatchResult(phase=PipelinePhase.SCAN, status=PhaseStatus.COMPLETED,
                                                  successful_count=2, items=[]),
             PipelinePhase.DOCUMENT_CONVERSION: PhaseBatchResult(
@@ -770,7 +770,7 @@ class TestIngestDocuments:
 
         report = engine.ingest_documents("/docs")
 
-        document_pipeline.process_directory.assert_called_once_with("/docs")
+        assert document_pipeline.process.call_args.args[0] == "/docs"
         assert (report.pages_converted, report.pages_ocr, report.pages_ocr_incomplete, report.pages_unreadable) == (
             15, 3, 1, 1)
         assert report.vectors_created == 11 and report.successful_ingestions == 2
@@ -809,7 +809,7 @@ class TestStorageCompaction:
     @patch('app.engine.service.izvoria_engine.db_manager')
     def test_the_ingestion_report_carries_the_bytes_saved(self, _, engine, media_pipeline):
         engine.start()
-        media_pipeline.process_directory.return_value = {
+        media_pipeline.process.return_value = {
             PipelinePhase.STORAGE_COMPACTION: PhaseBatchResult(
                 phase=PipelinePhase.STORAGE_COMPACTION, status=PhaseStatus.PARTIAL_SUCCESS, items=[
                     StorageCompactionJobResult(source_id=uuid.uuid4(), success=True, bytes_saved=700),
@@ -927,7 +927,7 @@ class TestIngestImages:
         from app.orchestration.domain.entities import ImageDescriptionJobResult
         engine.start()
         clean, invented, serbian, letter = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-        image_pipeline.process_directory.return_value = {
+        image_pipeline.process.return_value = {
             PipelinePhase.SCAN: PhaseBatchResult(phase=PipelinePhase.SCAN, status=PhaseStatus.COMPLETED,
                                                  successful_count=4, items=[]),
             PipelinePhase.IMAGE_DESCRIPTION: PhaseBatchResult(
@@ -947,7 +947,7 @@ class TestIngestImages:
 
         report = engine.ingest_images("/photos")
 
-        image_pipeline.process_directory.assert_called_once_with("/photos")
+        assert image_pipeline.process.call_args.args[0] == "/photos"
         assert (report.images_described, report.images_text_unverified, report.image_text_items_dropped,
                 report.image_ocr_lines_withheld) == (4, 1, 2, 26)
         assert report.vectors_created == 3 and report.clips_extracted == 0
@@ -1370,3 +1370,149 @@ class TestSourceProfiles:
 
         with pytest.raises(EngineOfflineError):
             engine.list_source_profiles()
+
+
+class TestIngestStopAndDelete:
+    """The generic ingest entry point: file lists, kind counts, glossary scope, stopping, and deleting a source."""
+
+    @pytest.fixture
+    def media_pipeline(self):
+        return Mock()
+
+    @pytest.fixture
+    def removal(self):
+        api = Mock()
+        api.remove_unfinished.return_value = Mock(count=2)
+        return api
+
+    @pytest.fixture
+    def job_manager(self):
+        from contextlib import nullcontext
+        manager = Mock()
+        manager.cancellation.side_effect = lambda token: nullcontext()
+        return manager
+
+    @pytest.fixture
+    def engine(self, media_pipeline, removal, job_manager):
+        engine = IzvoriaEngine(
+            async_model_service=Mock(), media_pipeline=media_pipeline, audio_pipeline=Mock(), live_pipeline=Mock(),
+            live_verified_pipeline=Mock(), live_qa_pipeline=Mock(), storage_api=Mock(), document_pipeline=Mock(),
+            image_pipeline=Mock(), source_removal_api=removal, job_manager=job_manager,
+        )
+        engine._state = EngineState.ONLINE
+        return engine
+
+    @staticmethod
+    def _scan(*paths):
+        return {PipelinePhase.SCAN: PhaseBatchResult(phase=PipelinePhase.SCAN, status=PhaseStatus.COMPLETED,
+                                                     successful_count=len(paths), items=list(paths))}
+
+    def test_a_file_list_reaches_the_pipeline_with_the_batch_token(self, engine, media_pipeline, job_manager):
+        media_pipeline.process.return_value = self._scan("/a/x.mp4")
+
+        engine.ingest(SourceType.VIDEO, ["/a/x.mp4", "/b"])
+
+        args, kwargs = media_pipeline.process.call_args
+        assert args == (["/a/x.mp4", "/b"], SourceType.VIDEO)
+        token = kwargs["cancel_token"]
+        job_manager.cancellation.assert_called_once_with(token)
+        assert engine.get_state() == EngineState.ONLINE and engine._ingest_cancel is None
+
+    def test_other_kinds_in_a_mixed_folder_are_counted_not_reported_as_files(self, engine, media_pipeline):
+        media_pipeline.process.return_value = self._scan(
+            "/c/1.mp4", "/c/2.MKV", "/c/notes.pdf", "/c/a.txt", "/c/b.jpg", "/c/c.png", "/c/d.csv")
+
+        report = engine.ingest(SourceType.VIDEO, "/c")
+
+        assert report.files_of_kind == 2
+        assert report.skipped_by_kind == {"document": 2, "image": 2, "other": 1}
+        assert report.cancelled is False and report.removed_unfinished == 0
+
+    def test_a_stop_removes_what_the_batch_left_unindexed(self, engine, media_pipeline, removal):
+        from app.orchestration.exceptions.workflow import IngestionCancelled
+
+        def stop_midway(targets, kind, cancel_token):
+            assert engine.cancel_ingestion() is True
+            assert cancel_token.is_cancelled
+            raise IngestionCancelled("stopped", partial_results=self._scan("/c/1.mp4"))
+        media_pipeline.process.side_effect = stop_midway
+
+        report = engine.ingest(SourceType.VIDEO, "/c")
+
+        assert report.cancelled is True and report.removed_unfinished == 2
+        removal.remove_unfinished.assert_called_once()
+        engine._async_service.wait_for_preloads.assert_called_once()
+        assert engine.get_state() == EngineState.ONLINE
+
+    def test_an_error_raised_while_stopping_is_part_of_the_stop(self, engine, media_pipeline):
+        def fail_after_stop(targets, kind, cancel_token):
+            engine.cancel_ingestion()
+            raise RuntimeError("phase gave up")
+        media_pipeline.process.side_effect = fail_after_stop
+
+        report = engine.ingest(SourceType.VIDEO, "/c")
+
+        assert report.cancelled is True
+
+    def test_an_error_without_a_stop_still_raises(self, engine, media_pipeline, removal):
+        media_pipeline.process.side_effect = RuntimeError("boom")
+
+        with pytest.raises(EngineError):
+            engine.ingest(SourceType.VIDEO, "/c")
+        removal.remove_unfinished.assert_not_called()
+        assert engine.get_state() == EngineState.ONLINE
+
+    def test_cancel_without_a_running_batch_is_a_no_op(self, engine):
+        assert engine.cancel_ingestion() is False
+
+    def test_the_glossary_applies_only_inside_a_recording_batch(self, engine, media_pipeline, tmp_path):
+        from app.core.config import settings
+        from app.features.domain_adaptation.domain.entities import GlossaryChoice
+        (tmp_path / settings.APPLIANCE_LANGUAGE).mkdir()
+        (tmp_path / settings.APPLIANCE_LANGUAGE / "custom_firm.json").write_text("{}")
+        before = (settings.APPLIANCE_INDUSTRY, settings.GLOSSARY_PATH)
+        seen = {}
+
+        def capture(targets, kind, cancel_token):
+            seen["glossary"] = (settings.APPLIANCE_INDUSTRY, settings.GLOSSARY_PATH)
+            return {}
+        media_pipeline.process.side_effect = capture
+
+        engine.ingest(SourceType.VIDEO, "/c", glossary=GlossaryChoice(industry="CUSTOM_FIRM", root=str(tmp_path)))
+
+        assert seen["glossary"] == ("CUSTOM_FIRM", str(tmp_path))
+        assert (settings.APPLIANCE_INDUSTRY, settings.GLOSSARY_PATH) == before
+
+    def test_a_missing_glossary_fails_before_any_work(self, engine, media_pipeline, tmp_path):
+        from app.features.domain_adaptation.domain.entities import GlossaryChoice
+
+        with pytest.raises(EngineError):
+            engine.ingest(SourceType.VIDEO, "/c", glossary=GlossaryChoice(industry="NOPE", root=str(tmp_path)))
+        media_pipeline.process.assert_not_called()
+        assert engine.get_state() == EngineState.ONLINE
+
+    def test_delete_source_delegates_to_source_removal(self, engine, removal):
+        source_id = uuid.uuid4()
+
+        engine.delete_source(source_id)
+
+        removal.remove.assert_called_once_with([source_id])
+        assert engine._inflight == 0
+
+    @pytest.mark.parametrize("state", [EngineState.INGESTING])
+    def test_delete_source_is_refused_while_ingesting(self, engine, removal, state):
+        engine._state = state
+        with pytest.raises(EngineBusyError):
+            engine.delete_source(uuid.uuid4())
+        removal.remove.assert_not_called()
+
+    @pytest.mark.parametrize("state", [EngineState.OFFLINE, EngineState.BOOTING])
+    def test_delete_source_is_refused_when_not_running(self, engine, removal, state):
+        engine._state = state
+        with pytest.raises(EngineOfflineError):
+            engine.delete_source(uuid.uuid4())
+
+    def test_delete_source_is_allowed_beside_a_report(self, engine, removal):
+        engine._state = EngineState.RESEARCHING
+        engine.delete_source(uuid.uuid4())
+        removal.remove.assert_called_once()

@@ -19,14 +19,17 @@ import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from izvoria_desktop.domain.entities import (
     ChatMessage,
     ConversationRef,
     Evidence,
+    GlossaryOption,
+    IngestBatchSpec,
     IngestionSummary,
     LanguageOption,
+    LibrarySource,
     LinkCheck,
     LinkDownload,
     ProgressTick,
@@ -114,7 +117,13 @@ class StubEngineGateway(IEngineGateway):
         self._conversations: Dict[uuid.UUID, dict] = {}
         self._searches: Dict[uuid.UUID, Tuple[SearchRecordRef, SearchOutcome]] = {}
         self._reports: Dict[uuid.UUID, dict] = {}
+        self._stop_batch = threading.Event()
+        self._glossary_choice: Dict[str, str] = {}
+        self._imported_glossaries: Dict[str, List[GlossaryOption]] = {}
+        self._library: Dict[uuid.UUID, LibrarySource] = {}
+        self.ingested_batches: List[IngestBatchSpec] = []
         self._seed_history()
+        self._seed_library()
 
     # ---------- lifecycle ----------
 
@@ -231,8 +240,15 @@ class StubEngineGateway(IEngineGateway):
     # ---------- ingestion ----------
 
     def ingest(self, path: str, mode: IngestMode, language: str) -> IngestionSummary:
+        return self.ingest_batch(IngestBatchSpec(targets=(path,), mode=mode, language=language))
+
+    def ingest_batch(self, spec: IngestBatchSpec) -> IngestionSummary:
+        path = spec.targets[0] if spec.targets else "/tmp/izvoria-stub"
+        mode, language = spec.mode, spec.language
         self.switch_language(language)
         self.ingested_languages.append(language)
+        self.ingested_batches.append(spec)
+        self._stop_batch.clear()
         self._ingesting = True
         try:
             files = 3
@@ -241,9 +257,18 @@ class StubEngineGateway(IEngineGateway):
             self._tick("directory_scan", JobProgressState.COMPLETED, 0, source_id=None)
             for phase in phases:
                 for index in range(files):
+                    if self._stop_batch.is_set():
+                        return IngestionSummary(target_path=path, scanned=files, files_of_kind=files,
+                                                duration_seconds=self._latency, stopped=True, removed=files)
                     self._tick(phase, JobProgressState.STARTED, index, source_id=sources[index])
                     time.sleep(self._latency * 0.05)
                     self._tick(phase, JobProgressState.COMPLETED, index, source_id=sources[index])
+            with self._history_lock:
+                for index, source_id in enumerate(sources[:-1]):
+                    self._library[source_id] = LibrarySource(
+                        source_id=source_id, name=f"stub_file_{index}.{mode.value}", source_type=mode.value,
+                        language=language, created_at=datetime.now(timezone.utc),
+                        title=f"Stub {mode.value} {index}", indexed=True)
             return IngestionSummary(
                 target_path=path,
                 scanned=files,
@@ -256,9 +281,106 @@ class StubEngineGateway(IEngineGateway):
                 duration_seconds=self._latency * len(phases) * files,
                 errors=((f"{path.rstrip('/')}/stub_file_2.mp4",
                          "Whisper heard 'de' (probability 0.97) in source stub, not English, so it was not transcribed"),),
+                files_of_kind=files,
             )
         finally:
             self._ingesting = False
+
+    def request_ingest_stop(self) -> bool:
+        if not self._ingesting:
+            return False
+        self._stop_batch.set()
+        return True
+
+    def accepted_suffixes(self) -> Dict[IngestMode, FrozenSet[str]]:
+        return {
+            IngestMode.VIDEO: frozenset({".mp4", ".mkv", ".mov", ".avi", ".webm"}),
+            IngestMode.AUDIO: frozenset({".mp3", ".wav", ".flac", ".m4a"}),
+            IngestMode.DOCUMENT: frozenset({".pdf", ".docx", ".txt", ".md", ".epub", ".html", ".rtf"}),
+            IngestMode.IMAGE: frozenset({".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}),
+        }
+
+    # ---------- glossaries ----------
+
+    def glossary_options(self, language: str) -> List[GlossaryOption]:
+        builtin = [GlossaryOption(key="builtin:general", name="General", industry="GENERAL")]
+        if language == "en":
+            builtin.append(GlossaryOption(key="builtin:prop_trading_macro", name="Prop Trading Macro",
+                                          industry="PROP_TRADING_MACRO"))
+        return builtin + list(self._imported_glossaries.get(language, []))
+
+    def default_glossary(self, language: str) -> Optional[str]:
+        return self._glossary_choice.get(language) or self.glossary_options(language)[-1].key
+
+    def remember_glossary(self, language: str, key: Optional[str]) -> None:
+        if key:
+            self._glossary_choice[language] = key
+
+    def import_glossary(self, language: str, path: str) -> GlossaryOption:
+        if not path.endswith(".json"):
+            raise InvalidRequestError("The file could not be read as JSON.")
+        key = Path(path).stem.lower()
+        option = GlossaryOption(key=f"imported:{key}", name=key.title(), industry=key.upper(),
+                                root="/tmp/izvoria-stub-glossaries", imported=True)
+        self._imported_glossaries.setdefault(language, []).append(option)
+        return option
+
+    # ---------- library ----------
+
+    def list_library(self) -> List[LibrarySource]:
+        with self._history_lock:
+            items = list(self._library.values())
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        return sorted(items, key=lambda item: item.created_at or epoch, reverse=True)
+
+    def edit_source_profile(self, source_id: uuid.UUID, title: str, topic: str) -> LibrarySource:
+        time.sleep(self._latency * 0.2)
+        with self._history_lock:
+            item = self._library.get(source_id)
+            if item is None:
+                raise InvalidRequestError("That file is no longer in the library.")
+            item = replace(item, title=title.strip(), topic=topic.strip())
+            self._library[source_id] = item
+        return item
+
+    def delete_source(self, source_id: uuid.UUID) -> int:
+        if self._ingesting:
+            raise EngineCallFailedError("Cannot delete a file while a batch is being ingested.")
+        with self._history_lock:
+            if self._library.pop(source_id, None) is None:
+                raise InvalidRequestError("That file is no longer in the library.")
+        return 2
+
+    def _seed_library(self) -> None:
+        earlier = datetime.now(timezone.utc) - timedelta(days=3)
+        for index, (name, kind, title, topic) in enumerate((
+            ("31 Jul - Day 1 Session 1.mp4", "video", "Trading Decoded, Day 1 Session 1",
+             "Course structure, market participants and hedging with futures."),
+            ("Overview.pdf", "document", "Trading Decoded overview", "Curriculum and calendar of the course."),
+            ("chart.png", "image", "", ""),
+        )):
+            source_id = uuid.uuid4()
+            self._library[source_id] = LibrarySource(
+                source_id=source_id, name=name, source_type=kind, language="en",
+                created_at=earlier + timedelta(hours=index), title=title, topic=topic, indexed=True)
+
+    # ---------- reports: rename and PDF ----------
+
+    def rename_report(self, report_id: uuid.UUID, title: str) -> ReportRef:
+        with self._history_lock:
+            entry = self._reports.get(report_id)
+            if entry is None:
+                raise InvalidRequestError("That report no longer exists.")
+            entry["ref"] = replace(entry["ref"], title=" ".join(title.split()))
+            if entry.get("document") is not None:
+                entry["document"] = replace(entry["document"], title=entry["ref"].title)
+            return entry["ref"]
+
+    def export_report_pdf(self, report_id: uuid.UUID) -> bytes:
+        with self._history_lock:
+            if report_id not in self._reports:
+                raise InvalidRequestError("That report no longer exists.")
+        return b"%PDF-1.4\n% Izvoria stub report\n%%EOF\n"
 
     # ---------- helpers ----------
 
