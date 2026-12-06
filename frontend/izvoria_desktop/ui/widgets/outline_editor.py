@@ -31,6 +31,7 @@ class _SectionCard(QFrame):
     """One editable section: title, brief, its sub-questions, and a way to drop it."""
 
     removeRequested = Signal(str)   # section key
+    questionsChanged = Signal()
 
     def __init__(self, section: ReportOutlineDraft, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -53,7 +54,10 @@ class _SectionCard(QFrame):
         header.addWidget(remove)
         layout.addLayout(header)
 
-        self._brief = QTextEdit(section.brief)
+        # setPlainText, never QTextEdit(text): given a string, QTextEdit reads it as HTML, which collapsed every
+        # line of the questions box into one, so a section's questions ran as a single search.
+        self._brief = QTextEdit()
+        self._brief.setPlainText(section.brief)
         tl.placeholder(self._brief, "What this section must cover")
         self._brief.setFixedHeight(54)
         layout.addWidget(self._brief)
@@ -61,9 +65,11 @@ class _SectionCard(QFrame):
         questions = tl.label("What to look for", role="subtle")
         layout.addWidget(questions)
 
-        self._questions = QTextEdit("\n".join(section.questions))
+        self._questions = QTextEdit()
+        self._questions.setPlainText("\n".join(section.questions))
         tl.placeholder(self._questions, "One topic or phrase per line")
         self._questions.setFixedHeight(56)
+        self._questions.textChanged.connect(self.questionsChanged.emit)
         tl.tooltip(self._questions, "Specific wording that appears in your material finds more than an abstract theme.")
         layout.addWidget(self._questions)
 
@@ -133,6 +139,11 @@ class OutlineEditor(QWidget):
         scroll.setWidget(self._sections)
         layout.addWidget(scroll, stretch=1)
 
+        # How many searches the plan will run, against the engine's limit
+        self._question_count = QLabel()
+        self._question_count.setProperty("role", "subtle")
+        layout.addWidget(self._question_count)
+
         self._warning = QLabel()
         self._warning.setWordWrap(True)
         self._warning.setVisible(False)
@@ -172,8 +183,10 @@ class OutlineEditor(QWidget):
         for section in plan.sections:
             card = _SectionCard(section)
             card.removeRequested.connect(self._on_remove)
+            card.questionsChanged.connect(self._update_question_count)
             self._cards.append(card)
             self._sections_layout.insertWidget(self._sections_layout.count() - 1, card)
+        self._update_question_count()
 
     def set_busy(self, busy: bool) -> None:
         self._start.setEnabled(not busy)
@@ -189,6 +202,25 @@ class OutlineEditor(QWidget):
                 self._cards.remove(card)
                 card.setParent(None)
                 card.deleteLater()
+        self._update_question_count()
+
+    def _question_total(self) -> int:
+        # A section with no questions gets one written from its heading by the engine
+        return sum(max(1, len(card.to_draft().questions)) for card in self._cards)
+
+    def _update_question_count(self) -> None:
+        limit = self._plan.max_questions if self._plan else 0
+        total = self._question_total()
+        if not limit:
+            self._question_count.setVisible(False)
+            return
+        self._question_count.setVisible(True)
+        tl.text(self._question_count, "{count} of at most {limit} searches", count=total, limit=limit)
+        if total > limit:
+            self._warn(tr("This plan has {count} searches; at most {limit} can run. Remove or merge some lines "
+                          "under \"What to look for\".", count=total, limit=limit))
+        elif not self._warning.isHidden():
+            self._warning.setVisible(False)
 
     def _on_start(self) -> None:
         if self._plan is None:
@@ -201,6 +233,16 @@ class OutlineEditor(QWidget):
             return
         if not sections:
             self._warn(tr("A report needs at least one section."))
+            return
+        max_sections = self._plan.max_sections
+        if max_sections and len(sections) > max_sections:
+            self._warn(tr("This plan has {count} sections; at most {limit} can run. Drop some.",
+                          count=len(sections), limit=max_sections))
+            return
+        total, limit = self._question_total(), self._plan.max_questions
+        if limit and total > limit:
+            self._warn(tr("This plan has {count} searches; at most {limit} can run. Remove or merge some lines "
+                          "under \"What to look for\".", count=total, limit=limit))
             return
 
         self._warning.setVisible(False)
@@ -215,6 +257,8 @@ class OutlineEditor(QWidget):
                 indexed_chunk_count=self._plan.indexed_chunk_count,
                 expected_job_count=self._plan.expected_job_count,
                 estimated_minutes=self._plan.estimated_minutes,
+                max_questions=self._plan.max_questions,
+                max_sections=self._plan.max_sections,
             )
         )
 

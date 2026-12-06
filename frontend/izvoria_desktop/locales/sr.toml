@@ -237,6 +237,10 @@ plural = "slavic"
 "The appliance proposed this outline from your material." = "Sistem je predložio ovaj plan na osnovu vašeg materijala."
 "Roughly {minutes} minutes; chat and search are unavailable while it runs." = "Traje otprilike {minutes} min, a za to vreme razgovor i pretraga nisu dostupni."
 "A report needs at least one section." = "Izveštaj mora da ima bar jedan odeljak."
+"This plan can't run as edited: it has too many sections or questions, or a section without a heading. Shorten it and start again." = "Ovaj plan ne može da se pokrene ovako: ima previše odeljaka ili pitanja, ili odeljak bez naslova. Skratite ga i pokrenite ponovo."
+"This plan has {count} searches; at most {limit} can run. Remove or merge some lines under \"What to look for\"." = "Ovaj plan ima {count} pretraga; najviše {limit} može da se pokrene. Uklonite ili spojite neke redove pod \"Šta tražiti\"."
+"This plan has {count} sections; at most {limit} can run. Drop some." = "Ovaj plan ima {count} odeljaka; najviše {limit} može da se pokrene. Izbacite neke."
+"{count} of at most {limit} searches" = "{count} od najviše {limit} pretraga"
 "Section {number} needs a heading before this can run." = "Odeljak {number} nema naslov — dodajte ga pre pokretanja."
 
 # ---- messages ----

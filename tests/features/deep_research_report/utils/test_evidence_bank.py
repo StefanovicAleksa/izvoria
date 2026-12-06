@@ -488,6 +488,19 @@ class TestEveryReportPromptFitsTheWindow:
 
         assert self._tokens(prompt) + 2 * settings.REPORT_PLAN_MAX_TOKENS < settings.REPORT_AUTHORING_N_CTX
 
+    @pytest.mark.parametrize("evidence_setting", ["REPORT_SECTION_EVIDENCE_TOKENS",
+                                                  "REPORT_SUMMARY_AUDIT_EVIDENCE_TOKENS"])
+    def test_the_citation_audit_fits_with_its_retry(self, evidence_setting):
+        """A section's (or the summary's) audit: its excerpts, every sentence of the longest text, the retried reply."""
+        from app.core.config import settings
+        from app.features.deep_research_report.data.prompts import AUDIT_SYSTEM_PROMPT, AUDIT_USER_TEMPLATE
+        longest_text = 2 * settings.REPORT_SECTION_MAX_TOKENS * self.CHARS_PER_TOKEN
+        sentences = "\n".join(f"S{n}: " + "w" * 120 for n in range(longest_text // 120))
+        prompt = AUDIT_SYSTEM_PROMPT + AUDIT_USER_TEMPLATE.format(evidence_block="", sentences=sentences, count=999)
+
+        total = (self._tokens(prompt) + getattr(settings, evidence_setting) + 2 * settings.REPORT_AUDIT_MAX_TOKENS)
+        assert total < settings.REPORT_AUTHORING_N_CTX
+
     def test_the_worst_case_bank_follows_the_settings(self, monkeypatch):
         from app.core.config import settings
         from app.features.deep_research_report.utils.evidence_bank import worst_case_bank_size
@@ -498,3 +511,54 @@ class TestEveryReportPromptFitsTheWindow:
 
         # Round 1: 12 x 12 + 50 x 3 + 6 neighbours; rounds 2-3: 6 x 12 + 6 each
         assert worst_case_bank_size(settings) == 300 + 2 * 78
+
+
+class TestRankForSection:
+    def test_own_hits_first_then_other_questions_then_neighbours_then_sweep_best_score_first(self):
+        from app.features.deep_research_report.domain.enums import EvidenceOrigin
+        from app.features.deep_research_report.utils.evidence_bank import rank_for_section
+        entries = [
+            _bank_entry(1, EvidenceOrigin.SWEEP),
+            _bank_entry(2, EvidenceOrigin.FAN_OUT, rerank=0.9).model_copy(update={"found_by": "other"}),
+            _bank_entry(3, EvidenceOrigin.NEIGHBOR),
+            _bank_entry(4, EvidenceOrigin.FAN_OUT, rerank=0.2).model_copy(update={"found_by": "mine"}),
+            _bank_entry(5, EvidenceOrigin.FAN_OUT, rerank=0.7).model_copy(update={"found_by": "mine"}),
+        ]
+        pairs = [(e.doc_number, object()) for e in entries]
+
+        ranked = rank_for_section(pairs, {e.doc_number: e for e in entries}, ["mine"])
+
+        assert [n for n, _ in ranked] == [5, 4, 2, 3, 1]
+
+
+class TestRepairDegenerateAssignment:
+    def _setup(self, bank_size):
+        import uuid
+        from app.features.deep_research_report.domain.entities import OutlineSection, ResearchPlan, SubQuestion
+        from app.features.deep_research_report.domain.enums import EvidenceOrigin
+        plan = ResearchPlan(report_id=uuid.uuid4(), topic="t",
+                            sections=[OutlineSection(key="a", title="A", order_index=0),
+                                      OutlineSection(key="b", title="B", order_index=1)],
+                            sub_questions=[SubQuestion(id=uuid.uuid4(), text="qa", section_key="a", order_index=0)])
+        evidence = [_bank_entry(n, EvidenceOrigin.FAN_OUT).model_copy(update={"found_by": "qa" if n <= 3 else None})
+                    for n in range(1, bank_size + 1)]
+        return plan, evidence
+
+    def test_only_the_section_given_most_of_the_bank_is_repaired(self):
+        from app.features.deep_research_report.utils.evidence_bank import repair_degenerate_assignment
+        plan, evidence = self._setup(40)
+        sections = [plan.sections[0].model_copy(update={"evidence_doc_numbers": list(range(1, 30))}),
+                    plan.sections[1].model_copy(update={"evidence_doc_numbers": [7, 8]})]
+
+        repaired_sections, repaired = repair_degenerate_assignment(sections, plan, evidence)
+
+        assert repaired == ["a"]
+        assert [s.evidence_doc_numbers for s in repaired_sections] == [[1, 2, 3], [7, 8]]
+
+    def test_a_small_bank_is_left_alone(self):
+        """With a handful of excerpts, one section legitimately using most of them is not a failure."""
+        from app.features.deep_research_report.utils.evidence_bank import repair_degenerate_assignment
+        plan, evidence = self._setup(10)
+        sections = [plan.sections[0].model_copy(update={"evidence_doc_numbers": list(range(1, 11))})]
+
+        assert repair_degenerate_assignment(sections, plan, evidence) == (sections, [])

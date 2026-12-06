@@ -330,6 +330,10 @@ class ReportPlanDraft:
     indexed_chunk_count: int = 0
     expected_job_count: int = 0
     estimated_minutes: int = 0
+    # The engine's limits (REPORT_MAX_SUB_QUESTIONS / REPORT_MAX_SECTIONS), so the editor can say so before Start
+    # rather than the engine refusing the plan; 0 means unknown, no check
+    max_questions: int = 0
+    max_sections: int = 0
 
 
 @dataclass(frozen=True)

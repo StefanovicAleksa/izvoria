@@ -85,3 +85,31 @@ class TestFormatAttempts:
 
         assert len(block) < 300
         assert "…" in block
+
+
+class TestWeakQuestions:
+    def test_a_weak_search_is_marked_with_its_section(self):
+        from app.features.deep_research_report.utils.query_log import format_attempts
+        attempts = [QueryAttempt(text="single prints", round_index=1, chunks_added=3, section_key="s3",
+                                 best_score=0.2)]
+
+        block = format_attempts(attempts, weak_threshold=0.5)
+
+        assert '- [s3] "single prints" -> 3 new excerpt(s) -- WEAK: no excerpt actually answers it' in block
+
+    def test_deep_mode_without_a_threshold_shows_no_weak_mark(self):
+        from app.features.deep_research_report.utils.query_log import format_attempts
+        attempts = [QueryAttempt(text="q", round_index=1, chunks_added=1, best_score=0.0)]
+
+        assert "WEAK" not in format_attempts(attempts)
+
+    def test_weak_sections_come_from_the_latest_round_and_skip_unscored_searches(self):
+        from app.features.deep_research_report.utils.query_log import weak_sections
+        attempts = [
+            QueryAttempt(text="a", round_index=1, section_key="s1", best_score=0.1),
+            QueryAttempt(text="b", round_index=2, section_key="s2", best_score=0.1),
+            QueryAttempt(text="c", round_index=2, section_key="s3", best_score=None),   # reranker failed
+            QueryAttempt(text="d", round_index=2, section_key="s4", best_score=0.9),
+        ]
+
+        assert weak_sections(attempts, 0.5) == {"s2"}

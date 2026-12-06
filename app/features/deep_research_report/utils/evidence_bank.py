@@ -104,6 +104,62 @@ def assign_by_provenance(plan: ResearchPlan, evidence: List[EvidenceEntry]) -> L
     ]
 
 
+# A section handed more than this share of a bank this big was not assigned anything: the outline model listed
+# (nearly) every excerpt. Seen in practice: six sections each given 190 of 198 excerpts, so every section read the
+# same first dozen and the report cited two recordings out of a bank drawn from twenty.
+DEGENERATE_ASSIGNMENT_SHARE = 0.5
+DEGENERATE_ASSIGNMENT_MIN_BANK = 20
+
+
+def repair_degenerate_assignment(
+        sections: List[OutlineSection],
+        plan: ResearchPlan,
+        evidence: List[EvidenceEntry],
+) -> Tuple[List[OutlineSection], List[str]]:
+    """
+    Sections whose assignment is "everything" get their own search's hits instead (assign_by_provenance), and the
+    keys repaired. A real assignment is selective; one that hands a section most of the bank carries no
+    information, and writing from it means writing from whatever happens to come first.
+    """
+    if len(evidence) < DEGENERATE_ASSIGNMENT_MIN_BANK:
+        return sections, []
+    limit = DEGENERATE_ASSIGNMENT_SHARE * len(evidence)
+    by_provenance = {s.key: s.evidence_doc_numbers for s in assign_by_provenance(plan, evidence)}
+    repaired: List[str] = []
+    out: List[OutlineSection] = []
+    for section in sections:
+        if len(set(section.evidence_doc_numbers)) > limit:
+            repaired.append(section.key)
+            section = section.model_copy(update={"evidence_doc_numbers": by_provenance.get(section.key, [])})
+        out.append(section)
+    return out, repaired
+
+
+def rank_for_section(
+        pairs: List[Tuple[int, RetrievedChunk]],
+        entries_by_number: Dict[int, EvidenceEntry],
+        own_queries: Iterable[str],
+) -> List[Tuple[int, RetrievedChunk]]:
+    """
+    A section's evidence, most relevant to it first: what its own questions found, then what other questions
+    found, then neighbours, then sweep hits; best rerank score first within each. Packing takes from the front,
+    so when a section has more evidence than its budget it keeps the excerpts about it, not the lowest-numbered.
+    """
+    own = set(own_queries)
+
+    def priority(pair: Tuple[int, RetrievedChunk]) -> Tuple[int, float, int]:
+        number, _ = pair
+        entry = entries_by_number[number]
+        if entry.found_by is not None and entry.found_by in own:
+            rank = 0
+        else:
+            rank = {EvidenceOrigin.FAN_OUT: 1, EvidenceOrigin.NEIGHBOR: 2, EvidenceOrigin.SWEEP: 3}.get(entry.origin, 4)
+        score = entry.rerank_score if entry.rerank_score is not None else float("-inf")
+        return rank, -score, number
+
+    return sorted(pairs, key=priority)
+
+
 def number_bank(
         hits: List[Tuple[RetrievedChunk, EvidenceOrigin, Optional[str]]],
         source_names: Dict[uuid.UUID, str],

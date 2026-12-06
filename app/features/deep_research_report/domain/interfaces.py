@@ -2,12 +2,12 @@
 
 import uuid
 from abc import ABC, abstractmethod
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from app.core.model_manager.domain.entities import LoadedModel, ModelManifest
 from app.core.model_manager.domain.interfaces import IModelLoader
 from app.features.deep_research_report.domain.entities import (
-    CorpusDigest, EvidenceEntry, OutlineAssignment, OutlineSection, Report, ReportSection,
+    CitationVerdict, CorpusDigest, EvidenceEntry, OutlineAssignment, OutlineSection, Report, ReportSection,
     ReportSummary, ResearchPlan,
 )
 from app.features.deep_research_report.domain.enums import ReportMode, ReportStatus
@@ -57,6 +57,16 @@ class IReportLlmAdapter(IModelLoader, ABC):
         """
         Tokens the bank index may take in the outline call: the window, less the prompt around the index and the
         reply's REPORT_OUTLINE_MAX_TOKENS. The caller cuts the index to it, so the call cannot overflow.
+        """
+        pass
+
+    @abstractmethod
+    def audit_citations(self, model: LoadedModel, sentences: str, sentence_count: int,
+                        evidence_block: str) -> Dict[int, CitationVerdict]:
+        """
+        For each numbered sentence ("S1: ..."), whether it is a claim and which excerpts in `evidence_block` state
+        it, judged from the excerpts' text alone, ignoring the citations the sentence carries. Keyed 1..N; a
+        sentence the model returned no verdict for is absent. See utils/citation_audit.py for how it is applied.
         """
         pass
 

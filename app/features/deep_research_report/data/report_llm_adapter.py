@@ -17,10 +17,10 @@ from app.core.model_manager.utils.llama_cpp_chat import build_llama, chat_comple
 from app.features.deep_research_report.data.prompts import (
     NO_EVIDENCE_SECTION, OUTLINE_USER_TEMPLATE, SCOPE_USER_TEMPLATE, SECTION_CITATION_RETRY_PROMPT,
     SECTION_USER_TEMPLATE, outline_system_prompt, scope_system_prompt, section_system_prompt,
-    SUMMARY_SYSTEM_PROMPT, SUMMARY_USER_TEMPLATE,
+    SUMMARY_SYSTEM_PROMPT, SUMMARY_USER_TEMPLATE, AUDIT_SYSTEM_PROMPT, AUDIT_USER_TEMPLATE,
 )
 from app.features.deep_research_report.domain.entities import (
-    CorpusDigest, FollowUpQuery, OutlineAssignment, OutlineSection, ResearchPlan, SubQuestion,
+    CitationVerdict, CorpusDigest, FollowUpQuery, OutlineAssignment, OutlineSection, ResearchPlan, SubQuestion,
 )
 from app.features.deep_research_report.domain.interfaces import IReportLlmAdapter
 from app.features.deep_research_report.exceptions.pipeline import JSONPlanParseError
@@ -30,6 +30,10 @@ from app.features.deep_research_report.utils.titles import clean_title
 from app.features.deep_research_report.utils.truncation import salvage_truncated_json, trim_to_last_sentence
 
 logger = logging.getLogger(__name__)
+
+
+# What one audit verdict costs to write: the JSON, up to three short quotes (see AUDIT_SYSTEM_PROMPT)
+AUDIT_TOKENS_PER_SENTENCE = 110
 
 
 class LlamaCppReportAdapter(IReportLlmAdapter):
@@ -443,6 +447,54 @@ class LlamaCppReportAdapter(IReportLlmAdapter):
     # ==========================================
     # COMPLETION HELPERS
     # ==========================================
+
+    # ==========================================
+    # 5. CITATION AUDIT
+    # ==========================================
+
+    def audit_citations(self, model: LoadedModel, sentences: str, sentence_count: int,
+                        evidence_block: str) -> Dict[int, CitationVerdict]:
+        try:
+            messages = [
+                {"role": "system", "content": AUDIT_SYSTEM_PROMPT},
+                {"role": "user", "content": AUDIT_USER_TEMPLATE.format(
+                    evidence_block=evidence_block, sentences=sentences, count=sentence_count)},
+            ]
+            # Sized to the reply it must hold (a verdict with quotes is ~70 tokens), so it is not cut off and
+            # written twice; REPORT_AUDIT_MAX_TOKENS caps a very long text, whose tail is then left as written.
+            budget = min(settings.REPORT_AUDIT_MAX_TOKENS, AUDIT_TOKENS_PER_SENTENCE * sentence_count + 200)
+            parsed = self._json_completion(model, messages, budget,
+                                           retry_tokens=2 * budget, salvage=True)
+            return self._verdicts_from_json(parsed, sentence_count)
+        except Exception as e:
+            raise map_report_error(e, context="Auditing citations") from e
+
+    @staticmethod
+    def _verdicts_from_json(parsed: dict, sentence_count: int) -> Dict[int, CitationVerdict]:
+        """Verdicts keyed by sentence number. Entries for sentences that do not exist, or malformed, are ignored."""
+        verdicts: Dict[int, CitationVerdict] = {}
+        for item in parsed.get("verdicts") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                number = int(item.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if not 1 <= number <= sentence_count or number in verdicts:
+                continue
+            docs, quotes = [], []
+            for support in item.get("support") or []:
+                if not isinstance(support, dict):
+                    continue
+                try:
+                    doc = int(str(support.get("doc")).replace("Doc", "").strip(" []"))
+                except ValueError:
+                    continue
+                docs.append(doc)
+                quotes.append(str(support.get("quote") or ""))
+            verdicts[number] = CitationVerdict(claim=item.get("claim") is not False, supported_by=tuple(docs),
+                                               quotes=tuple(quotes))
+        return verdicts
 
     def _generate(self, model: LoadedModel, messages: List[Dict[str, str]], max_tokens: int,
                   json_mode: bool = False) -> Tuple[str, bool]:

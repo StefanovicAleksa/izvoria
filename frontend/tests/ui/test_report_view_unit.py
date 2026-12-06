@@ -110,6 +110,24 @@ class TestPlanApproval:
         assert plan.sections[0].key == "s1"
         assert mode in (ReportMode.DEEP, ReportMode.EXHAUSTIVE)
 
+    def test_each_question_comes_back_as_its_own_search_and_text_stays_text(self, view):
+        """
+        QTextEdit(text) reads its text as HTML: every line of a section's questions collapsed into one, so twelve
+        questions ran as three searches. And a brief with "<" or "&" in it must survive as written.
+        """
+        started = []
+        view.reportRequested.connect(lambda plan, mode: started.append(plan))
+        plan = _plan()
+        first = replace(plan.sections[0], brief="Where VAH < VAL & the open sits",
+                        questions=("What creates a single print?", "What is a poor high?", "Where are ledges?"))
+        view.show_plan(replace(plan, sections=(first,) + tuple(plan.sections[1:])))
+
+        view._outline._on_start()
+
+        section = started[0].sections[0]
+        assert section.questions == ("What creates a single print?", "What is a poor high?", "Where are ledges?")
+        assert section.brief == "Where VAH < VAL & the open sits"
+
     def test_the_proposed_title_can_be_edited_before_approval(self, view):
         started = []
         view.reportRequested.connect(lambda plan, mode: started.append(plan))
@@ -437,3 +455,60 @@ class TestRenameAndFormulas:
             display_markdown="x ![formula](izvoria-math://0)", formulas=(MathFormula(0, "a", svg),)))
         assert "izvoria-math://0" in widget.toHtml()
         widget.deleteLater()
+
+
+class TestOutlineEditorLimits:
+    """The engine refuses a plan past REPORT_MAX_SUB_QUESTIONS; the editor says so before Start, with the count."""
+
+    @staticmethod
+    def _editor(qt_app, questions_per_section, max_questions=12, max_sections=8):
+        import uuid
+        from izvoria_desktop.domain.entities import ReportOutlineDraft, ReportPlanDraft
+        from izvoria_desktop.ui.widgets.outline_editor import OutlineEditor
+        editor = OutlineEditor()
+        editor.show_plan(ReportPlanDraft(
+            report_id=uuid.uuid4(), topic="t", max_questions=max_questions, max_sections=max_sections,
+            sections=tuple(ReportOutlineDraft(key=f"s{i}", title=f"S{i}", brief="b",
+                                              questions=tuple(f"q{i}-{j}" for j in range(n)))
+                           for i, n in enumerate(questions_per_section)),
+        ))
+        return editor
+
+    def test_a_plan_within_the_limit_starts(self, qt_app):
+        editor = self._editor(qt_app, [6, 6])
+        accepted = []
+        editor.accepted.connect(accepted.append)
+
+        editor._on_start()
+
+        assert len(accepted) == 1
+        assert accepted[0].max_questions == 12
+        assert editor._question_count.text() == "12 of at most 12 searches"
+
+    def test_a_plan_over_the_question_limit_is_held_back_with_the_count(self, qt_app):
+        editor = self._editor(qt_app, [10, 11])
+        accepted = []
+        editor.accepted.connect(accepted.append)
+
+        editor._on_start()
+
+        assert accepted == []
+        assert "21 searches" in editor._warning.text() and "12" in editor._warning.text()
+
+    def test_the_warning_clears_once_the_plan_is_trimmed(self, qt_app):
+        editor = self._editor(qt_app, [7, 7])
+        assert not editor._warning.isHidden()
+
+        editor._cards[1]._questions.setPlainText("one\ntwo")
+
+        assert editor._warning.isHidden()
+        assert editor._question_count.text() == "9 of at most 12 searches"
+
+    def test_a_plan_over_the_section_limit_is_held_back(self, qt_app):
+        editor = self._editor(qt_app, [1, 1, 1], max_sections=2)
+        accepted = []
+        editor.accepted.connect(accepted.append)
+
+        editor._on_start()
+
+        assert accepted == [] and "3 sections" in editor._warning.text()

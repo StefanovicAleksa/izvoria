@@ -258,6 +258,8 @@ class DeepResearchReportPipeline:
             hits: List[Tuple[RetrievedChunk, EvidenceOrigin, Optional[str]]] = []
             queries = [(q.text, SearchQuery(prompt=q.text, limit=min(settings.REPORT_RERANK_TOP_N, 20)))
                        for q in plan.sub_questions]
+            # Which section each query searches for, so a weak question can send its section back to gathering
+            section_of: Dict[str, str] = {q.text: q.section_key for q in plan.sub_questions}
             swept_total = 0
             rounds_used = 0
             # What this run has already searched for, and what each search was worth. Both halves are
@@ -273,7 +275,8 @@ class DeepResearchReportPipeline:
                     # the same sources. Later rounds search the follow-up queries alone.
                     sweep = self._topic_sweep(plan.topic) if round_index == 1 else None
 
-                    round_hits, swept = self._gather_round(report_id, plan, queries, sweep, cancel_token)
+                    round_hits, swept, best_scores = self._gather_round(
+                        report_id, plan, queries, sweep, cancel_token)
                     before = len(hits)
                     before_ids = {chunk.chunk_id for chunk, _, _ in hits}
                     # Deduped across ALL rounds, not per round: `research_report_evidence` carries a unique
@@ -284,7 +287,8 @@ class DeepResearchReportPipeline:
                     # Round 1's value is the real coverage claim; later rounds run no sweep and report 0.
                     swept_total = max(swept_total, swept)
 
-                    round_attempts = self._record_attempts(queries, round_hits, before_ids, round_index)
+                    round_attempts = self._record_attempts(queries, round_hits, before_ids, round_index,
+                                                           section_of, best_scores)
                     attempts.extend(round_attempts)
 
                     logger.info(
@@ -293,7 +297,9 @@ class DeepResearchReportPipeline:
                     )
                     logger.info(
                         f"Report {report_id} round {round_index} query yield: "
-                        + "; ".join(f"{a.chunks_added} x {a.text[:70]!r}" for a in round_attempts)
+                        + "; ".join(f"{a.chunks_added} x {a.text[:70]!r}"
+                                    + (f" (best {a.best_score:.2f})" if a.best_score is not None else "")
+                                    for a in round_attempts)
                     )
 
                     if round_index > 1 and added == 0:
@@ -341,9 +347,8 @@ class DeepResearchReportPipeline:
                             report_id, plan, hits, swept_total, mode, rounds_used, cancel_token
                         )
 
-                    logger.info(
-                        f"Report {report_id}: gathering again for {len(follow_ups)} unsupported section(s)."
-                    )
+                    logger.info(f"Report {report_id}: gathering again with {len(follow_ups)} follow-up search(es).")
+                    section_of.update({f.text: f.section_key for f in follow_ups})
                     queries = [(f.text, SearchQuery(prompt=f.text,
                                                     limit=min(settings.REPORT_RERANK_TOP_N, 20)))
                                for f in follow_ups]
@@ -437,6 +442,8 @@ class DeepResearchReportPipeline:
             round_hits: List[Tuple[RetrievedChunk, EvidenceOrigin, Optional[str]]],
             known_ids: set,
             round_index: int,
+            section_of: Optional[Dict[str, str]] = None,
+            best_scores: Optional[Dict[str, Optional[float]]] = None,
     ) -> List[QueryAttempt]:
         """
         Credits each query with the chunks it put in the bank that were not in it already.
@@ -460,7 +467,8 @@ class DeepResearchReportPipeline:
                 credited[found_by] += 1
 
         return [
-            QueryAttempt(text=text, round_index=round_index, chunks_added=credited[text])
+            QueryAttempt(text=text, round_index=round_index, chunks_added=credited[text],
+                         section_key=(section_of or {}).get(text), best_score=(best_scores or {}).get(text))
             for text, _ in queries
         ]
 
@@ -559,10 +567,12 @@ class DeepResearchReportPipeline:
             queries: List[Tuple[str, SearchQuery]],
             sweep: Optional[CorpusSweep],
             cancel_token: Optional[CancellationToken],
-    ) -> Tuple[List[Tuple[RetrievedChunk, EvidenceOrigin, Optional[str]]], int]:
+    ) -> Tuple[List[Tuple[RetrievedChunk, EvidenceOrigin, Optional[str]]], int, Dict[str, Optional[float]]]:
         """
         One gathering round: one embedder residency, then one reranker residency, then optionally one
-        scrubber residency. Returns this round's hits and how many sources the sweep covered.
+        scrubber residency. Returns this round's hits, how many sources the sweep covered, and each query's
+        best reranker score (0.0 when it kept nothing; None when unscored), before deduplication credits a
+        shared excerpt to one query only.
 
         Every query goes through a single batched search. Calling the retrieval phase once per query would
         be the same SQL at the cost of one 2.2 GB model load each.
@@ -580,6 +590,7 @@ class DeepResearchReportPipeline:
             raise WorkflowStateError(f"Pipeline halted: evidence gathering failed. {sweep_result.errors}")
 
         hits: List[Tuple[RetrievedChunk, EvidenceOrigin, Optional[str]]] = []
+        best_scores: Dict[str, Optional[float]] = {}
 
         if batch.results:
             # Fired only once there is something to rerank. A preload on a path that returns early would
@@ -590,6 +601,8 @@ class DeepResearchReportPipeline:
             ranked = self._rerank(report_id, queries, batch.results)
             for question_text, chunks in ranked:
                 hits.extend((chunk, EvidenceOrigin.FAN_OUT, question_text) for chunk in chunks)
+                scores = [c.rerank_score for c in chunks if c.rerank_score is not None]
+                best_scores[question_text] = max(scores) if scores else (0.0 if not chunks else None)
 
         hits.extend((chunk, EvidenceOrigin.SWEEP, None) for chunk in batch.sweep_results)
 
@@ -597,7 +610,7 @@ class DeepResearchReportPipeline:
         if settings.REPORT_SCRUB_ENABLED:
             deduped = self._scrub(report_id, plan, deduped, cancel_token)
 
-        return deduped, batch.swept_source_count
+        return deduped, batch.swept_source_count, best_scores
 
     def _rerank(
             self,

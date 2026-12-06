@@ -806,7 +806,9 @@ class IzvoriaEngine(IIzvoriaEngine):
         Deliberately coarse -- it exists so a person can decide whether to start, not to be accurate.
         """
         rounds = max(1, settings.REPORT_MAX_GATHER_ROUNDS)
-        return max(5, (4 + (sub_questions // 4)) * rounds + (sections * 3))
+        # A section's citation audit (~2 minutes with its quotes) roughly doubles its cost; the summary has one too
+        per_section, audit_summary = (5, 2) if settings.REPORT_CITATION_AUDIT else (3, 0)
+        return max(5, (4 + (sub_questions // 4)) * rounds + (sections * per_section) + audit_summary)
 
     def execute_iterative_research_report(self, report_id: uuid.UUID, approved_plan: ResearchPlan) -> Report:
         """

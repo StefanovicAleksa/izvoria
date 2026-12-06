@@ -220,6 +220,30 @@ class TestSectionOutcomes:
         assert "2. Storage" in context
 
 
+    def test_each_section_is_written_knowing_its_own_questions(self, phase, report_api):
+        """So that when its evidence overflows the budget, what its own questions found is what it keeps."""
+        from app.features.deep_research_report.domain.entities import SubQuestion
+        plan = _plan().model_copy(update={"sub_questions": [
+            SubQuestion(id=uuid.uuid4(), text="how was it handled", section_key="s1", order_index=0),
+            SubQuestion(id=uuid.uuid4(), text="where was it stored", section_key="s2", order_index=1),
+            SubQuestion(id=uuid.uuid4(), text="who signed for it", section_key="s1", order_index=2),
+        ]})
+
+        phase.execute_report(REPORT_ID, plan, _evidence(), {})
+
+        asked = {c.kwargs["section"].key: c.kwargs["own_queries"] for c in report_api.write_section.call_args_list}
+        assert asked == {"s1": ["how was it handled", "who signed for it"], "s2": ["where was it stored"]}
+
+
+    def test_the_summary_is_given_the_bank_so_its_citations_can_be_audited(self, phase, report_api):
+        evidence, lookup = _evidence(), {uuid.uuid4(): object()}
+
+        phase.execute_report(REPORT_ID, _plan(), evidence, lookup)
+
+        kwargs = report_api.write_summary.call_args.kwargs
+        assert kwargs["evidence"] is evidence and kwargs["chunk_lookup"] is lookup
+
+
 class TestResume:
     def test_pending_keys_limit_the_run_to_unwritten_sections(self, phase, report_api):
         phase.execute_report(REPORT_ID, _plan(), _evidence(), {}, pending_keys=["s2"])
@@ -393,6 +417,19 @@ class TestStopOnGaps:
 
         async_service.trigger_unload.assert_called_once()
         assert async_service.trigger_unload.call_args.kwargs["flush"] is True
+
+    def test_a_follow_up_for_a_covered_section_also_stops_the_run(self, phase, report_api):
+        """optimize_outline returns one for a covered section only when its question went unanswered."""
+        report_api.optimize_outline.return_value = OutlineAssignment(
+            sections=[OutlineSection(key="s1", title="Handling", order_index=0, evidence_doc_numbers=[1]),
+                      OutlineSection(key="s2", title="Storage", order_index=1, evidence_doc_numbers=[2])],
+            follow_ups=[FollowUpQuery(section_key="s1", text="re-worded weak question")],
+        )
+
+        result = phase.execute_report(REPORT_ID, _plan(), _evidence(), {}, stop_on_gaps=True)
+
+        assert phase.stopped_for_gaps(result) is True
+        report_api.write_section.assert_not_called()
 
     def test_a_fully_covered_outline_writes_straight_through(self, phase, report_api):
         result = phase.execute_report(REPORT_ID, _plan(), _evidence(), {}, stop_on_gaps=True)
