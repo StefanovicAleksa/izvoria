@@ -4,6 +4,17 @@ This log tracks **feature-level milestones**, not every commit. It's written for
 
 **Regression fixes name the commit that introduced the problem and the commit that fixed it** (`git show <hash>`), so a repeat of a mistake can be traced straight to its source.
 
+## Desktop: the web's upgrades, a working Stop, and a 37-hour course ingested
+
+The desktop app gained what the web version had: a **Library** view (title and topic editable, delete), **report Rename, Save as PDF and typeset formulas**, chat `[Doc N]` citations that open their evidence card, a **glossary picker** per Video/Audio batch with import (validated by `scripts/validate_glossary.py`, remembered per language, `data/glossary_catalog.py`), an **ingestion queue** run one batch at a time (`service/ingest_queue.py`), **Stop** for the running batch, and files/folders/drag and drop as targets. `frontend/main.py --enqueue kind[:lang]:path` queues batches at start.
+
+- **Engine:** `IzvoriaEngine.ingest(kind, targets, glossary=None)` and `cancel_ingestion()`. Pipelines check a cancel token between phases; a stop removes the batch's sources that never reached the index (`app/features/source_removal`, shared with the web's `web_deploy/common/source_removal.py`). `glossary_scope` sets the glossary for one batch. `delete_source(id)` for the Library.
+- **Files over 2 GB were refused** (`files.file_size_bytes` was a 32-bit integer; 13 of the course's 24 videos are larger). Migration 0008 makes it `BIGINT`; a failed save now deletes its vault copy.
+- **The kernel's OOM killer took the app, VS Code and a training job down** on the first 2h15m live session: NeMo's `get_argmin_mat` built dense 29,169 x 9,589 matrices, 12+ GB. Replaced by a blockwise version with the same result (`app/features/diarization/data/nemo_memory_patch.py`): 5.2 GB peak on that file. The app ran the rest of the night as its own capped user service beside the training job.
+- **Two English live sessions were refused as Welsh** (0.51): the language guard judged only the first 30 s of speech, room chatter on a recorded session. It now averages three 30 s windows from the start, middle and end of the speech.
+- **A resumed batch dropped the interview**: hallucination correction re-ran on a diarized transcript with a zero-length one-word segment and raised. A zero-length segment is now judged by whether its instant is inside speech.
+- **The run:** Axia "Trading Decoded", 24 videos (37 h 5 min) plus 8 documents and 3 images, in English with the `prop_trading_macro` glossary: 1,508 indexed chunks, about 8 h 30 min of processing on the RTX 3060 while a CPU training job used the cores.
+
 ## The Izvoria mark
 
 The app has a mark: two offset half-discs in the accent colour. `data/brand/` holds it as SVG and PNG (see its README). It is the web app's favicon and home-screen icon (`web_deploy/frontend/public/assets/`) and the desktop app's window and taskbar icon (`ui/icons.py`, `app_icon`).
