@@ -110,6 +110,24 @@ class TestPlanApproval:
         assert plan.sections[0].key == "s1"
         assert mode in (ReportMode.DEEP, ReportMode.EXHAUSTIVE)
 
+    def test_each_question_comes_back_as_its_own_search_and_text_stays_text(self, view):
+        """
+        QTextEdit(text) reads its text as HTML: every line of a section's questions collapsed into one, so twelve
+        questions ran as three searches. And a brief with "<" or "&" in it must survive as written.
+        """
+        started = []
+        view.reportRequested.connect(lambda plan, mode: started.append(plan))
+        plan = _plan()
+        first = replace(plan.sections[0], brief="Where VAH < VAL & the open sits",
+                        questions=("What creates a single print?", "What is a poor high?", "Where are ledges?"))
+        view.show_plan(replace(plan, sections=(first,) + tuple(plan.sections[1:])))
+
+        view._outline._on_start()
+
+        section = started[0].sections[0]
+        assert section.questions == ("What creates a single print?", "What is a poor high?", "Where are ledges?")
+        assert section.brief == "Where VAH < VAL & the open sits"
+
     def test_the_proposed_title_can_be_edited_before_approval(self, view):
         started = []
         view.reportRequested.connect(lambda plan, mode: started.append(plan))

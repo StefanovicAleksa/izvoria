@@ -53,7 +53,10 @@ class _SectionCard(QFrame):
         header.addWidget(remove)
         layout.addLayout(header)
 
-        self._brief = QTextEdit(section.brief)
+        # setPlainText, never QTextEdit(text): given a string, QTextEdit reads it as HTML, which collapsed every
+        # line of the questions box into one, so a section's questions ran as a single search.
+        self._brief = QTextEdit()
+        self._brief.setPlainText(section.brief)
         tl.placeholder(self._brief, "What this section must cover")
         self._brief.setFixedHeight(54)
         layout.addWidget(self._brief)
@@ -61,7 +64,8 @@ class _SectionCard(QFrame):
         questions = tl.label("What to look for", role="subtle")
         layout.addWidget(questions)
 
-        self._questions = QTextEdit("\n".join(section.questions))
+        self._questions = QTextEdit()
+        self._questions.setPlainText("\n".join(section.questions))
         tl.placeholder(self._questions, "One topic or phrase per line")
         self._questions.setFixedHeight(56)
         tl.tooltip(self._questions, "Specific wording that appears in your material finds more than an abstract theme.")
